@@ -150,7 +150,7 @@ impl IconCache {
         let (result_tx, result_rx) = mpsc::channel::<(PathBuf, Option<DecodedIcon>)>();
 
         let worker = thread::Builder::new()
-            .name("tinycast-icons".to_string())
+            .name("darkcast-icons".to_string())
             .spawn(move || {
                 unsafe {
                     let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

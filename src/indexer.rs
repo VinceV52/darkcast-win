@@ -191,7 +191,7 @@ pub fn spawn_indexer(
     ctx: egui::Context,
 ) {
     let _ = thread::Builder::new()
-        .name("tinycast-indexer".to_string())
+        .name("darkcast-indexer".to_string())
         .spawn(move || {
             let entries = index_installed_apps(&config, &custom_scan_dirs);
             let _ = tx.send(entries);
@@ -810,7 +810,7 @@ mod tests {
     #[test]
     fn custom_scan_walks_depth_2_only_and_filters_junk() {
         let root = std::env::temp_dir().join(format!(
-            "tinycast_portable_scan_test_{}",
+            "darkcast_portable_scan_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);

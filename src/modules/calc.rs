@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use fend_core::Interrupt;
 
-use crate::modules::{LauncherModule, ModuleAction, ModuleResult, ModuleResultKind};
+use crate::modules::{
+    LauncherModule, ModuleAction, ModuleDescriptor, ModuleResult, ModuleResultKind,
+};
 
 const EVAL_TIMEOUT: Duration = Duration::from_millis(20);
 const MAX_QUERY_LEN: usize = 256;
@@ -37,32 +39,25 @@ impl Interrupt for TimeoutInterrupt {
 pub struct CalculatorModule;
 
 impl CalculatorModule {
+    pub const DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+        id: "calculator",
+        name: "Inline Calculator",
+        description: "Evaluate math expressions, percentages, bases, and unit conversions live in search.",
+        slash_command: Some("calc"),
+        default_enabled: true,
+        constructor: Self::build,
+    };
+
     pub fn new() -> Self {
         Self
+    }
+
+    fn build() -> Box<dyn LauncherModule> {
+        Box::new(Self::new())
     }
 }
 
 impl LauncherModule for CalculatorModule {
-    fn id(&self) -> &'static str {
-        "calculator"
-    }
-
-    fn name(&self) -> &'static str {
-        "Inline Calculator"
-    }
-
-    fn description(&self) -> &'static str {
-        "Evaluate math expressions, percentages, bases, and unit conversions live in search."
-    }
-
-    fn slash_command(&self) -> Option<&'static str> {
-        Some("calc")
-    }
-
-    fn default_enabled(&self) -> bool {
-        true
-    }
-
     fn query(&self, input: &str, is_slash_mode: bool) -> Vec<ModuleResult> {
         let eval_res = if is_slash_mode {
             evaluate_explicit(input)
@@ -75,7 +70,7 @@ impl LauncherModule for CalculatorModule {
         };
 
         vec![ModuleResult {
-            module_id: self.id(),
+            module_id: Self::DESCRIPTOR.id,
             action_id: calc.copy_value,
             title: calc.display,
             subtitle: "Press Enter to copy result".to_string(),

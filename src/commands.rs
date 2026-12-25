@@ -12,6 +12,16 @@ pub struct CommandPaletteItem {
     pub action: ModuleAction,
 }
 
+impl CommandPaletteItem {
+    /// Text inserted into the search bar when the user presses `Tab` to autocomplete.
+    pub fn autocomplete_text(&self) -> String {
+        match &self.action {
+            ModuleAction::SetQuery(q) => q.clone(),
+            _ => self.slash.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CommandRoute {
     /// Filtered list of built-in system commands + enabled module slash commands.
@@ -58,7 +68,7 @@ const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         slash: "/quit",
-        description: "Quit tinycast-win and exit the system tray",
+        description: "Quit Darkcast and exit the system tray",
         action: ModuleAction::Quit,
     },
 ];
@@ -95,14 +105,15 @@ impl CommandRouter {
                 && let Some(results) = modules.query_slash(cmd, args)
             {
                 let module_name = modules
-                    .descriptors()
+                    .statuses()
                     .into_iter()
-                    .find(|d| {
-                        d.enabled
-                            && d.slash_command
-                                .is_some_and(|s| s.eq_ignore_ascii_case(cmd))
+                    .find(|s| {
+                        s.enabled
+                            && s.descriptor
+                                .slash_command
+                                .is_some_and(|c| c.eq_ignore_ascii_case(cmd))
                     })
-                    .map(|d| d.name.to_string())
+                    .map(|s| s.descriptor.name.to_string())
                     .unwrap_or_else(|| format!("/{cmd}"));
 
                 return CommandRoute::ActiveModule {
@@ -124,13 +135,13 @@ impl CommandRouter {
             })
             .collect();
 
-        for desc in modules.descriptors() {
-            if desc.enabled
-                && let Some(cmd) = desc.slash_command
+        for status in modules.statuses() {
+            if status.enabled
+                && let Some(cmd) = status.descriptor.slash_command
             {
                 catalog.push(CommandPaletteItem {
                     slash: format!("/{cmd}"),
-                    description: desc.description.to_string(),
+                    description: status.descriptor.description.to_string(),
                     badge: "Module",
                     action: ModuleAction::SetQuery(format!("/{cmd} ")),
                 });
@@ -200,7 +211,7 @@ mod tests {
         cfg.modules.calculator.enabled = true;
 
         let mut reg = ModuleRegistry::new();
-        reg.register(Box::new(CalculatorModule::new()), &cfg);
+        reg.register(CalculatorModule::DESCRIPTOR, &cfg);
 
         let mut router = CommandRouter::new();
         let CommandRoute::Picker(all) = router.route("/", &reg) else {
@@ -209,6 +220,8 @@ mod tests {
         assert!(all.iter().any(|c| c.slash == "/settings"));
         assert!(all.iter().any(|c| c.slash == "/modules"));
         assert!(all.iter().any(|c| c.slash == "/calc"));
+        let calc_item = all.iter().find(|c| c.slash == "/calc").unwrap();
+        assert_eq!(calc_item.autocomplete_text(), "/calc ");
 
         // Disable calculator -> `/calc` disappears from command picker.
         reg.set_enabled("calculator", false);
@@ -222,13 +235,14 @@ mod tests {
     fn command_router_filters_and_routes_slash_arguments() {
         let cfg = Config::default();
         let mut reg = ModuleRegistry::new();
-        reg.register(Box::new(CalculatorModule::new()), &cfg);
+        reg.register(CalculatorModule::DESCRIPTOR, &cfg);
 
         let mut router = CommandRouter::new();
         let CommandRoute::Picker(mod_hits) = router.route("/mod", &reg) else {
             panic!("/mod should be picker");
         };
         assert_eq!(mod_hits[0].slash, "/modules");
+        assert_eq!(mod_hits[0].autocomplete_text(), "/modules");
         assert_eq!(
             mod_hits[0].action,
             ModuleAction::OpenSettingsTab(SettingsTab::Modules)

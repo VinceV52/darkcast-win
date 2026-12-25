@@ -13,7 +13,7 @@ mod win32;
 
 use eframe::egui;
 
-use crate::app::TinycastApp;
+use crate::app::DarkcastApp;
 use crate::config::Config;
 
 fn main() -> eframe::Result<()> {
@@ -25,7 +25,7 @@ fn main() -> eframe::Result<()> {
     let canvas_height = (config.general.window_height + 180.0).max(620.0);
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("tinycast-win")
+        .with_title("Darkcast")
         .with_inner_size([canvas_width, canvas_height])
         .with_decorations(false)
         .with_transparent(true)
@@ -42,8 +42,8 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "tinycast-win",
+        "Darkcast",
         options,
-        Box::new(move |cc| Ok(Box::new(TinycastApp::new(cc, config)))),
+        Box::new(move |cc| Ok(Box::new(DarkcastApp::new(cc, config)))),
     )
 }

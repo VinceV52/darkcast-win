@@ -33,29 +33,12 @@ pub enum ModuleAction {
     None,
 }
 
-/// Read-only metadata snapshot for rendering Settings -> Modules and `/commands` dynamically.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleDescriptor {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub slash_command: Option<&'static str>,
-    pub enabled: bool,
-}
-
 /// Pluggable launcher module interface.
-/// Disabled modules never have `on_enable()` called and must not spawn threads or hold resources.
+///
+/// Modules are lazily constructed via [`ModuleDescriptor::constructor`] only when enabled.
+/// When disabled, `on_disable()` runs and the boxed instance is immediately dropped so disabled
+/// modules hold zero threads, zero Win32 hooks, and zero heap memory.
 pub trait LauncherModule {
-    fn id(&self) -> &'static str;
-    fn name(&self) -> &'static str;
-    fn description(&self) -> &'static str;
-    fn slash_command(&self) -> Option<&'static str> {
-        None
-    }
-    fn default_enabled(&self) -> bool {
-        true
-    }
-
     fn on_enable(&mut self) {}
     fn on_disable(&mut self) {}
 
@@ -63,14 +46,38 @@ pub trait LauncherModule {
     fn execute(&mut self, action_id: &str) -> ModuleAction;
 }
 
-struct RegisteredModule {
-    module: Box<dyn LauncherModule>,
-    enabled: bool,
+/// Lightweight static metadata and lazy factory function for a pluggable module.
+#[derive(Clone, Copy)]
+pub struct ModuleDescriptor {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub slash_command: Option<&'static str>,
+    pub default_enabled: bool,
+    pub constructor: fn() -> Box<dyn LauncherModule>,
 }
 
-/// Owns all registered `LauncherModule` instances and manages their config-driven lifecycle.
+/// Read-only status snapshot used by Settings -> Modules and the `/commands` router.
+#[derive(Clone, Copy)]
+pub struct ModuleStatus {
+    pub descriptor: ModuleDescriptor,
+    pub enabled: bool,
+}
+
+struct ModuleEntry {
+    descriptor: ModuleDescriptor,
+    instance: Option<Box<dyn LauncherModule>>,
+}
+
+/// Owns all registered module descriptors and lazily instantiates only enabled modules.
+///
+/// Strict Zero-RAM Rule:
+/// - Disabled modules remain `instance: None` (never constructed on startup).
+/// - Toggling a module OFF invokes `on_disable()`, drops `instance` (`None`), and trims the
+///   process working set via `SetProcessWorkingSetSize`.
+/// - Toggling a module ON calls `constructor()` followed by `on_enable()`.
 pub struct ModuleRegistry {
-    entries: Vec<RegisteredModule>,
+    entries: Vec<ModuleEntry>,
 }
 
 impl Default for ModuleRegistry {
@@ -86,60 +93,71 @@ impl ModuleRegistry {
         }
     }
 
-    /// Registers a module and invokes `on_enable()` immediately only if enabled in `config`.
-    pub fn register(&mut self, mut module: Box<dyn LauncherModule>, config: &Config) {
+    /// Registers a module descriptor. Only calls `constructor()` and `on_enable()` if the module
+    /// is enabled in `config`; disabled modules stay `None`.
+    pub fn register(&mut self, descriptor: ModuleDescriptor, config: &Config) {
         let enabled = config
             .modules
-            .is_enabled(module.id(), module.default_enabled());
-        if enabled {
+            .is_enabled(descriptor.id, descriptor.default_enabled);
+        let instance = if enabled {
+            let mut module = (descriptor.constructor)();
             module.on_enable();
-        }
-        self.entries.push(RegisteredModule { module, enabled });
+            Some(module)
+        } else {
+            None
+        };
+        self.entries.push(ModuleEntry {
+            descriptor,
+            instance,
+        });
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
         self.entries
             .iter()
-            .find(|e| e.module.id() == id)
-            .is_some_and(|e| e.enabled)
+            .find(|e| e.descriptor.id == id)
+            .is_some_and(|e| e.instance.is_some())
     }
 
-    /// Dynamically enables or disables a module, calling `on_enable()` or `on_disable()`.
+    /// Dynamically toggles a module ON (lazy construct + `on_enable`) or OFF (`on_disable` + drop).
+    /// Callers defer `win32::trim_working_set()` until after the palette window is hidden so
+    /// working-set trimming never interferes with active rendering or wake transitions.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.module.id() == id) else {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.descriptor.id == id) else {
             return false;
         };
-        if entry.enabled == enabled {
+        let currently_enabled = entry.instance.is_some();
+        if currently_enabled == enabled {
             return false;
         }
-        entry.enabled = enabled;
+
         if enabled {
-            entry.module.on_enable();
-        } else {
-            entry.module.on_disable();
+            let mut module = (entry.descriptor.constructor)();
+            module.on_enable();
+            entry.instance = Some(module);
+        } else if let Some(mut module) = entry.instance.take() {
+            module.on_disable();
+            drop(module);
         }
         true
     }
 
-    pub fn descriptors(&self) -> Vec<ModuleDescriptor> {
+    pub fn statuses(&self) -> Vec<ModuleStatus> {
         self.entries
             .iter()
-            .map(|e| ModuleDescriptor {
-                id: e.module.id(),
-                name: e.module.name(),
-                description: e.module.description(),
-                slash_command: e.module.slash_command(),
-                enabled: e.enabled,
+            .map(|e| ModuleStatus {
+                descriptor: e.descriptor,
+                enabled: e.instance.is_some(),
             })
             .collect()
     }
 
-    /// Queries all enabled modules passively against a normal search input (no leading `/`).
+    /// Queries all enabled (instantiated) modules passively against a normal search input.
     pub fn query_passive(&self, input: &str) -> Vec<ModuleResult> {
         let mut results = Vec::new();
         for entry in &self.entries {
-            if entry.enabled {
-                results.extend(entry.module.query(input, false));
+            if let Some(module) = &entry.instance {
+                results.extend(module.query(input, false));
             }
         }
         results.sort_by_key(|a| std::cmp::Reverse(a.score));
@@ -150,32 +168,36 @@ impl ModuleRegistry {
     pub fn query_slash(&self, slash_cmd: &str, args: &str) -> Option<Vec<ModuleResult>> {
         let cmd_lower = slash_cmd.to_ascii_lowercase();
         let entry = self.entries.iter().find(|e| {
-            e.enabled
-                && e.module
-                    .slash_command()
+            e.instance.is_some()
+                && e.descriptor
+                    .slash_command
                     .is_some_and(|c| c.eq_ignore_ascii_case(&cmd_lower))
         })?;
-        Some(entry.module.query(args, true))
+        let module = entry.instance.as_ref()?;
+        Some(module.query(args, true))
     }
 
     pub fn execute(&mut self, module_id: &str, action_id: &str) -> ModuleAction {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.enabled && e.module.id() == module_id)
+            .find(|e| e.descriptor.id == module_id)
         else {
             return ModuleAction::None;
         };
-        entry.module.execute(action_id)
+        let Some(module) = entry.instance.as_mut() else {
+            return ModuleAction::None;
+        };
+        module.execute(action_id)
     }
 }
 
 impl Drop for ModuleRegistry {
     fn drop(&mut self) {
         for entry in &mut self.entries {
-            if entry.enabled {
-                entry.module.on_disable();
-                entry.enabled = false;
+            if let Some(mut module) = entry.instance.take() {
+                module.on_disable();
+                drop(module);
             }
         }
     }
@@ -184,37 +206,41 @@ impl Drop for ModuleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct DummyModule {
-        enables: Arc<AtomicUsize>,
-        disables: Arc<AtomicUsize>,
+    static CONSTRUCTED: AtomicUsize = AtomicUsize::new(0);
+    static ENABLED: AtomicUsize = AtomicUsize::new(0);
+    static DISABLED: AtomicUsize = AtomicUsize::new(0);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    struct DummyModule;
+
+    impl DummyModule {
+        fn build() -> Box<dyn LauncherModule> {
+            CONSTRUCTED.fetch_add(1, Ordering::SeqCst);
+            Box::new(Self)
+        }
+    }
+
+    impl Drop for DummyModule {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl LauncherModule for DummyModule {
-        fn id(&self) -> &'static str {
-            "dummy"
-        }
-        fn name(&self) -> &'static str {
-            "Dummy"
-        }
-        fn description(&self) -> &'static str {
-            "Test module"
-        }
-        fn slash_command(&self) -> Option<&'static str> {
-            Some("dm")
-        }
         fn on_enable(&mut self) {
-            self.enables.fetch_add(1, Ordering::SeqCst);
+            ENABLED.fetch_add(1, Ordering::SeqCst);
         }
+
         fn on_disable(&mut self) {
-            self.disables.fetch_add(1, Ordering::SeqCst);
+            DISABLED.fetch_add(1, Ordering::SeqCst);
         }
+
         fn query(&self, input: &str, is_slash_mode: bool) -> Vec<ModuleResult> {
             if is_slash_mode {
                 vec![ModuleResult {
-                    module_id: self.id(),
+                    module_id: "dummy",
                     action_id: input.to_string(),
                     title: format!("Echo: {input}"),
                     subtitle: String::new(),
@@ -227,35 +253,46 @@ mod tests {
                 Vec::new()
             }
         }
+
         fn execute(&mut self, action_id: &str) -> ModuleAction {
             ModuleAction::CopyAndHide(action_id.to_string())
         }
     }
 
+    const DUMMY_DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+        id: "dummy",
+        name: "Dummy",
+        description: "Test lazy module",
+        slash_command: Some("dm"),
+        default_enabled: true,
+        constructor: DummyModule::build,
+    };
+
     #[test]
-    fn registry_enforces_lifecycle_hooks_and_disabled_isolation() {
-        let enables = Arc::new(AtomicUsize::new(0));
-        let disables = Arc::new(AtomicUsize::new(0));
+    fn registry_enforces_lazy_instantiation_and_zero_ram_drop() {
+        CONSTRUCTED.store(0, Ordering::SeqCst);
+        ENABLED.store(0, Ordering::SeqCst);
+        DISABLED.store(0, Ordering::SeqCst);
+        DROPPED.store(0, Ordering::SeqCst);
 
         let mut cfg = Config::default();
         cfg.modules.set_enabled("dummy", false);
 
         let mut reg = ModuleRegistry::new();
-        reg.register(
-            Box::new(DummyModule {
-                enables: Arc::clone(&enables),
-                disables: Arc::clone(&disables),
-            }),
-            &cfg,
-        );
+        reg.register(DUMMY_DESCRIPTOR, &cfg);
 
-        // Disabled at startup -> never calls on_enable and responds to no queries.
-        assert_eq!(enables.load(Ordering::SeqCst), 0);
+        // Disabled at startup -> constructor and on_enable must NEVER run.
+        assert_eq!(CONSTRUCTED.load(Ordering::SeqCst), 0);
+        assert_eq!(ENABLED.load(Ordering::SeqCst), 0);
+        assert!(!reg.is_enabled("dummy"));
         assert!(reg.query_slash("dm", "hi").is_none());
 
-        // Enabling dynamically calls on_enable and activates slash queries.
+        // Enabling dynamically constructs the instance and calls on_enable.
         assert!(reg.set_enabled("dummy", true));
-        assert_eq!(enables.load(Ordering::SeqCst), 1);
+        assert_eq!(CONSTRUCTED.load(Ordering::SeqCst), 1);
+        assert_eq!(ENABLED.load(Ordering::SeqCst), 1);
+        assert!(reg.is_enabled("dummy"));
+
         let hits = reg.query_slash("dm", "hello").expect("should respond");
         assert_eq!(hits.len(), 1);
         assert_eq!(
@@ -263,9 +300,11 @@ mod tests {
             ModuleAction::CopyAndHide("hello".to_string())
         );
 
-        // Disabling dynamically calls on_disable and silences queries.
+        // Disabling dynamically calls on_disable AND immediately drops the instance (None).
         assert!(reg.set_enabled("dummy", false));
-        assert_eq!(disables.load(Ordering::SeqCst), 1);
+        assert_eq!(DISABLED.load(Ordering::SeqCst), 1);
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+        assert!(!reg.is_enabled("dummy"));
         assert!(reg.query_slash("dm", "hello").is_none());
     }
 }

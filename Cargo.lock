@@ -266,6 +266,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "darkcast"
+version = "1.1.0"
+dependencies = [
+ "directories",
+ "eframe",
+ "egui",
+ "fend-core",
+ "nucleo-matcher",
+ "raw-window-handle",
+ "rusqlite",
+ "serde",
+ "toml",
+ "windows",
+]
+
+[[package]]
 name = "directories"
 version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1908,22 +1924,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "tinycast-win"
-version = "1.0.0"
-dependencies = [
- "directories",
- "eframe",
- "egui",
- "fend-core",
- "nucleo-matcher",
- "raw-window-handle",
- "rusqlite",
- "serde",
- "toml",
- "windows",
 ]
 
 [[package]]

@@ -8,7 +8,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -18,21 +18,26 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos,
-    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER,
-    WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
+    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -58,10 +63,37 @@ pub fn extract_hwnd(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
-/// Applies frameless transparent palette styles: strips all Win32 frame/border flags,
-/// disables DWM non-client rendering/shadows, and hides the window from Alt-Tab and the taskbar.
+/// Applies frameless transparent palette styles at startup: nullifies the GDI class background
+/// brush (`GCLP_HBRBACKGROUND = 0`) so `WM_ERASEBKGND` never flashes solid pixels, strips all
+/// Win32 frame/border flags, disables DWM non-client rendering/shadows, and hides the window from
+/// Alt-Tab and the taskbar.
 pub fn configure_palette_window(hwnd_raw: isize) {
+    if hwnd_raw != 0 {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+        }
+    }
     apply_borderless_popup_style(hwnd_raw, false);
+}
+
+/// Sets or clears `DWMWA_CLOAK` (attribute 13) on the palette window.
+/// Cloaking keeps the HWND completely invisible to DWM compositing while `eframe`/`glow` presents
+/// fresh transparent swapchain frames on wake, eliminating any stale-frame or GDI flash.
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let value: BOOL = BOOL(if cloaked { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
 }
 
 /// Re-applies `WS_POPUP | WS_VISIBLE`, strips any overlapped/border flags winit may re-add on show,
@@ -290,20 +322,16 @@ fn shell_execute_wide(wide: &[u16], display_label: &str) -> Result<(), String> {
 }
 
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE_NAME: PCWSTR = w!("tinycast-win");
+const RUN_VALUE_NAME: PCWSTR = w!("Darkcast");
+const LEGACY_RUN_VALUE_NAME: PCWSTR = w!("tinycast-win");
 
-/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\tinycast-win` exists.
-pub fn is_start_at_login_enabled() -> bool {
+unsafe fn has_run_value(hkey: HKEY, value_name: PCWSTR) -> bool {
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut byte_len: u32 = 0;
     unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
-            return false;
-        }
-        let mut val_type = REG_VALUE_TYPE::default();
-        let mut byte_len: u32 = 0;
-        let present = RegQueryValueExW(
+        RegQueryValueExW(
             hkey,
-            RUN_VALUE_NAME,
+            value_name,
             None,
             Some(&mut val_type),
             None,
@@ -311,14 +339,61 @@ pub fn is_start_at_login_enabled() -> bool {
         )
         .is_ok()
             && val_type == REG_SZ
-            && byte_len > size_of::<u16>() as u32;
+            && byte_len > size_of::<u16>() as u32
+    }
+}
+
+/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Darkcast` exists.
+pub fn is_start_at_login_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let present = has_run_value(hkey, RUN_VALUE_NAME);
         let _ = RegCloseKey(hkey);
         present
     }
 }
 
-/// Adds or removes the current executable under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-/// without requiring UAC elevation.
+/// Migrates any legacy `HKCU\...\Run\tinycast-win` entry to `Darkcast` pointing at the current
+/// `Darkcast.exe` binary and removes the old `tinycast-win` registry value.
+pub fn migrate_legacy_start_at_login() {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            Some(0),
+            KEY_READ | KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+
+        let has_legacy = has_run_value(hkey, LEGACY_RUN_VALUE_NAME);
+        let has_new = has_run_value(hkey, RUN_VALUE_NAME);
+        if has_legacy {
+            let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
+            if !has_new && let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&quoted);
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr().cast::<u8>(),
+                    wide.len() * size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(hkey, RUN_VALUE_NAME, Some(0), REG_SZ, Some(bytes));
+            }
+        }
+
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+/// Adds or removes the current executable under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Darkcast`
+/// without requiring UAC elevation, and removes any lingering legacy `tinycast-win` value.
 pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
     unsafe {
         let mut hkey = HKEY::default();
@@ -329,6 +404,9 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
                 return Err(format!("failed to open HKCU Run key: {create_err:?}"));
             }
         }
+
+        // Always clean up any old `tinycast-win` Run entry.
+        let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
 
         let res = if enabled {
             let exe = std::env::current_exe()
@@ -356,6 +434,14 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         res
+    }
+}
+
+/// Asks Windows to trim unused pages from the current process working set (e.g., right after
+/// disabling and dropping a pluggable module).
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

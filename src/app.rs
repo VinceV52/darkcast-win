@@ -180,7 +180,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub struct TinycastApp {
+pub struct DarkcastApp {
     config: Config,
     event_rx: Receiver<AppEvent>,
     hotkey_host: HotkeyTrayHost,
@@ -201,8 +201,11 @@ pub struct TinycastApp {
     hwnd: Option<isize>,
     visible: bool,
     pending_hide_frames: u8,
+    frames_until_uncloak: u8,
+    pending_working_set_trim: bool,
     should_exit: bool,
     request_search_focus: bool,
+    move_search_cursor_end: bool,
     needs_style_flush: bool,
     shown_at: Option<Instant>,
     anim_started_at: Option<Instant>,
@@ -213,9 +216,10 @@ pub struct TinycastApp {
     search_id: egui::Id,
 }
 
-impl TinycastApp {
+impl DarkcastApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut config: Config) -> Self {
         configure_visuals(&cc.egui_ctx);
+        win32::migrate_legacy_start_at_login();
         config.general.start_at_login = win32::is_start_at_login_enabled();
 
         let (event_tx, event_rx) = mpsc::channel();
@@ -232,16 +236,16 @@ impl TinycastApp {
         let icon_cache = IconCache::new(cc.egui_ctx.clone());
         let surfaces = SurfaceTextures::new(&cc.egui_ctx);
 
-        // Register all pluggable modules; disabled modules never run `on_enable()`.
-        let mut modules = ModuleRegistry::new();
-        modules.register(Box::new(CalculatorModule::new()), &config);
-        modules.register(
-            Box::new(ClipboardModule::new(
-                config.modules.clipboard.clone(),
-                cc.egui_ctx.clone(),
-            )),
-            &config,
+        // Configure host handle for lazy clipboard construction (zero threads/RAM when disabled).
+        crate::modules::clipboard::configure_host(
+            config.modules.clipboard.clone(),
+            cc.egui_ctx.clone(),
         );
+
+        // Register all pluggable module descriptors; disabled modules stay `None` (zero RAM).
+        let mut modules = ModuleRegistry::new();
+        modules.register(CalculatorModule::DESCRIPTOR, &config);
+        modules.register(ClipboardModule::DESCRIPTOR, &config);
 
         Self {
             config,
@@ -264,8 +268,11 @@ impl TinycastApp {
             hwnd: None,
             visible: false,
             pending_hide_frames: 0,
+            frames_until_uncloak: 0,
+            pending_working_set_trim: false,
             should_exit: false,
             request_search_focus: false,
+            move_search_cursor_end: false,
             needs_style_flush: false,
             shown_at: None,
             anim_started_at: None,
@@ -273,7 +280,7 @@ impl TinycastApp {
             drawer_height: 0.0,
             last_anim_tick: None,
             query: String::new(),
-            search_id: egui::Id::unique("tinycast_search_input"),
+            search_id: egui::Id::unique("darkcast_search_input"),
         }
     }
 
@@ -520,12 +527,23 @@ impl TinycastApp {
     }
 
     fn show_palette(&mut self, ctx: &egui::Context, initial_query: Option<String>, open_settings: bool) {
+        let was_hidden = !self.visible || self.pending_hide_frames > 0;
+
+        // 1. Cloak via DWMWA_CLOAK before showing so Windows never flashes a stale swapchain
+        //    or GDI background frame on wake.
+        if was_hidden && let Some(hwnd) = self.hwnd {
+            win32::set_window_cloaked(hwnd, true);
+        }
+
+        // 2. Reset search input, animation progress (0.0), and palette state before waking.
         self.visible = true;
         self.pending_hide_frames = 0;
+        self.frames_until_uncloak = if was_hidden { 2 } else { 0 };
         self.shown_at = Some(Instant::now());
         self.anim_started_at = None;
         self.seen_focus_since_show = false;
         self.request_search_focus = !open_settings;
+        self.move_search_cursor_end = false;
         self.needs_style_flush = true;
         self.drawer_height = 0.0;
         self.last_anim_tick = Some(Instant::now());
@@ -540,6 +558,8 @@ impl TinycastApp {
         self.scroll_to_selection = true;
         self.refresh_results();
 
+        // 3. Position, make visible, and focus while still cloaked; ui() will uncloak once
+        //    fresh transparent frames have been presented to the GPU swapchain.
         if let Some(hwnd) = self.hwnd {
             win32::position_top_center_on_cursor_monitor(hwnd);
             win32::show_and_focus_window(hwnd);
@@ -554,6 +574,7 @@ impl TinycastApp {
             return;
         }
         self.pending_hide_frames = 2;
+        self.frames_until_uncloak = 0;
         self.shown_at = None;
         self.anim_started_at = None;
         self.seen_focus_since_show = false;
@@ -572,10 +593,18 @@ impl TinycastApp {
     fn finalize_hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
         self.pending_hide_frames = 0;
+        self.frames_until_uncloak = 0;
         if let Some(hwnd) = self.hwnd {
+            win32::set_window_cloaked(hwnd, true);
             win32::hide_window(hwnd);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+
+        // Only trim working-set pages after the window is hidden, never during wake.
+        if self.pending_working_set_trim {
+            self.pending_working_set_trim = false;
+            win32::trim_working_set();
+        }
     }
 
     fn toggle_palette(&mut self, ctx: &egui::Context) {
@@ -601,6 +630,7 @@ impl TinycastApp {
                 self.query = new_query;
                 self.selected_index = 0;
                 self.request_search_focus = true;
+                self.move_search_cursor_end = true;
                 self.refresh_results();
                 self.last_anim_tick = Some(Instant::now());
                 ctx.request_repaint();
@@ -694,6 +724,9 @@ impl TinycastApp {
         if let Some((module_id, enabled)) = actions.module_toggled {
             self.config.modules.set_enabled(module_id, enabled);
             self.modules.set_enabled(module_id, enabled);
+            if !enabled {
+                self.pending_working_set_trim = true;
+            }
 
             if module_id == "clipboard"
                 && let Err(err) = self.hotkey_host.update_hotkeys(
@@ -791,9 +824,11 @@ impl TinycastApp {
         let mut open_settings_shortcut = false;
         let mut escape_pressed = false;
         let mut move_delta: isize = 0;
+        let mut tab_autocomplete = false;
         let mut activate = false;
 
         let navigable = !self.settings_open && self.is_expanded();
+        let in_command_picker = matches!(self.active_view, ActiveView::CommandPicker(_));
 
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma) {
@@ -814,6 +849,9 @@ impl TinycastApp {
                     || i.consume_key(egui::Modifiers::CTRL, egui::Key::P)
                 {
                     move_delta -= 1;
+                }
+                if in_command_picker && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                    tab_autocomplete = true;
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                     activate = true;
@@ -837,6 +875,21 @@ impl TinycastApp {
             }
             self.hide_palette(ctx);
             return true;
+        }
+
+        if tab_autocomplete
+            && let ActiveView::CommandPicker(items) = &self.active_view
+            && let Some(cmd) = items.get(self.selected_index)
+        {
+            self.query = cmd.autocomplete_text();
+            self.selected_index = 0;
+            self.scroll_to_selection = true;
+            self.request_search_focus = true;
+            self.move_search_cursor_end = true;
+            self.refresh_results();
+            self.last_anim_tick = Some(Instant::now());
+            ctx.request_repaint();
+            return false;
         }
 
         let count = self.total_result_count();
@@ -893,7 +946,7 @@ impl TinycastApp {
     }
 }
 
-impl eframe::App for TinycastApp {
+impl eframe::App for DarkcastApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         egui::Rgba::TRANSPARENT.to_array()
     }
@@ -905,6 +958,7 @@ impl eframe::App for TinycastApp {
             win32::configure_palette_window(hwnd);
             win32::position_top_center_on_cursor_monitor(hwnd);
             if !self.visible {
+                win32::set_window_cloaked(hwnd, true);
                 win32::hide_window(hwnd);
             }
             self.hwnd = Some(hwnd);
@@ -943,6 +997,19 @@ impl eframe::App for TinycastApp {
                 win32::enforce_visible_borderless_style(hwnd);
             }
             self.needs_style_flush = false;
+        }
+
+        // Wait until fresh clean transparent frames have been presented to the GPU swapchain
+        // before uncloaking the window via DWMWA_CLOAK = FALSE.
+        if self.frames_until_uncloak > 0 {
+            self.frames_until_uncloak -= 1;
+            if self.frames_until_uncloak == 0 {
+                if let Some(hwnd) = self.hwnd {
+                    win32::set_window_cloaked(hwnd, false);
+                }
+            } else {
+                ctx.request_repaint();
+            }
         }
 
         self.icon_cache.poll(&ctx);
@@ -1190,6 +1257,20 @@ impl eframe::App for TinycastApp {
                                 self.request_search_focus = false;
                             }
                         }
+
+                        if self.move_search_cursor_end {
+                            if let Some(mut state) =
+                                egui::TextEdit::load_state(&ctx, self.search_id)
+                            {
+                                let end = self.query.chars().count();
+                                let ccursor = egui::text::CCursor::new(end);
+                                state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::one(ccursor),
+                                ));
+                                state.store(&ctx, self.search_id);
+                            }
+                            self.move_search_cursor_end = false;
+                        }
                     }
                 }
 
@@ -1217,12 +1298,12 @@ impl eframe::App for TinycastApp {
                         }
 
                         if self.settings_open {
-                            let descriptors = self.modules.descriptors();
+                            let statuses = self.modules.statuses();
                             settings_actions = Some(self.settings_state.render(
                                 &mut drawer_ui,
                                 &ctx,
                                 &mut self.config,
-                                &descriptors,
+                                &statuses,
                             ));
                         } else {
                             let preview_height = if selected_preview.is_some() { 70.0 } else { 0.0 };
@@ -1523,6 +1604,20 @@ impl eframe::App for TinycastApp {
                                                     egui::RichText::new(action)
                                                         .size(11.5)
                                                         .color(PaletteTheme::TEXT_SECONDARY),
+                                                );
+                                            }
+
+                                            if matches!(
+                                                self.active_view,
+                                                ActiveView::CommandPicker(_)
+                                            ) && count > 0
+                                            {
+                                                ui.add_space(10.0);
+                                                render_keycap(ui, "Tab");
+                                                ui.label(
+                                                    egui::RichText::new("Autocomplete")
+                                                        .size(11.5)
+                                                        .color(PaletteTheme::TEXT_TERTIARY),
                                                 );
                                             }
                                         },

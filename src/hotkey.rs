@@ -97,7 +97,7 @@ impl HotkeyTrayHost {
         let host_hwnd_thread = Arc::clone(&host_hwnd);
 
         let thread = thread::Builder::new()
-            .name("tinycast-tray-hotkey".to_string())
+            .name("darkcast-tray-hotkey".to_string())
             .spawn(move || {
                 run_win32_host(
                     primary_hotkey,
@@ -202,7 +202,7 @@ fn run_win32_host(
             return;
         };
 
-        let class_name = w!("TinycastWinTrayHostClass");
+        let class_name = w!("DarkcastTrayHostClass");
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(host_wnd_proc),
             hInstance: hmodule.into(),
@@ -214,7 +214,7 @@ fn run_win32_host(
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("tinycast-win host"),
+            w!("Darkcast host"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -365,7 +365,7 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, hotkey_label: &str, add: bool) {
         ..Default::default()
     };
 
-    let tip_text = format!("tinycast-win ({hotkey_label})");
+    let tip_text = format!("Darkcast ({hotkey_label})");
     let tip: Vec<u16> = tip_text.encode_utf16().collect();
     let copy_len = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -402,7 +402,7 @@ unsafe fn show_tray_menu(hwnd: HWND, clipboard_enabled: bool) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_REINDEX, w!("Re-index Apps"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, w!("Open Config File"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit tinycast-win"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Darkcast"));
 
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {

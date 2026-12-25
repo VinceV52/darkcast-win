@@ -365,10 +365,14 @@ fn parse_virtual_key(key: &str) -> Option<u32> {
 impl Config {
     pub fn data_dir() -> PathBuf {
         if let Some(dirs) = BaseDirs::new() {
-            dirs.config_dir().join("tinycast-win")
+            dirs.config_dir().join("Darkcast")
         } else {
             PathBuf::from(".")
         }
+    }
+
+    pub fn legacy_data_dir() -> Option<PathBuf> {
+        BaseDirs::new().map(|dirs| dirs.config_dir().join("tinycast-win"))
     }
 
     pub fn config_path() -> PathBuf {
@@ -379,8 +383,40 @@ impl Config {
         Self::data_dir().join("clipboard.db")
     }
 
-    /// Loads `config.toml` or writes a commented default configuration file on first run.
+    /// Migrates `%APPDATA%\tinycast-win\config.toml` (and `clipboard.db`) to `%APPDATA%\Darkcast\`
+    /// when the new directory does not yet have a configuration file.
+    fn migrate_legacy_dir(legacy_dir: &std::path::Path, new_dir: &std::path::Path) -> bool {
+        let new_cfg = new_dir.join("config.toml");
+        if new_cfg.exists() {
+            return false;
+        }
+        let legacy_cfg = legacy_dir.join("config.toml");
+        if !legacy_cfg.is_file() {
+            return false;
+        }
+        if fs::create_dir_all(new_dir).is_err() {
+            return false;
+        }
+        if fs::copy(&legacy_cfg, &new_cfg).is_err() {
+            return false;
+        }
+        // Preserve clipboard history database alongside config if present.
+        let legacy_db = legacy_dir.join("clipboard.db");
+        let new_db = new_dir.join("clipboard.db");
+        if legacy_db.is_file() && !new_db.exists() {
+            let _ = fs::copy(&legacy_db, &new_db);
+        }
+        true
+    }
+
+    /// Loads `config.toml`, migrating from legacy `%APPDATA%\tinycast-win` if present,
+    /// or writes a commented default configuration file on first run.
     pub fn load_or_create() -> Self {
+        let data_dir = Self::data_dir();
+        if let Some(legacy_dir) = Self::legacy_data_dir() {
+            let _ = Self::migrate_legacy_dir(&legacy_dir, &data_dir);
+        }
+
         let path = Self::config_path();
         if let Ok(content) = fs::read_to_string(&path)
             && let Ok(mut cfg) = toml::from_str::<Config>(&content)
@@ -397,7 +433,7 @@ impl Config {
         cfg
     }
 
-    /// Persists the current configuration immediately to `%APPDATA%\tinycast-win\config.toml`.
+    /// Persists the current configuration immediately to `%APPDATA%\Darkcast\config.toml`.
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&Self::config_path())
     }
@@ -409,7 +445,7 @@ impl Config {
         }
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
-        let content = format!("# tinycast-win configuration (auto-saved)\n\n{body}");
+        let content = format!("# Darkcast configuration (auto-saved)\n\n{body}");
 
         let tmp = path.with_extension("toml.tmp");
         if fs::write(&tmp, &content).is_ok() && fs::rename(&tmp, path).is_ok() {
@@ -483,7 +519,7 @@ impl Config {
     }
 }
 
-const DEFAULT_CONFIG_TEMPLATE: &str = r#"# tinycast-win configuration
+const DEFAULT_CONFIG_TEMPLATE: &str = r#"# Darkcast configuration
 
 [general]
 hotkey = "Alt+Space"
@@ -567,7 +603,7 @@ mod tests {
         assert!(!parsed.hide_app("unwanted app"));
         parsed.custom_scan_dirs.push(r"D:\Games\Portable".to_string());
 
-        let tmp = std::env::temp_dir().join(format!("tinycast_cfg_test_{}.toml", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("darkcast_cfg_test_{}.toml", std::process::id()));
         parsed.save_to(&tmp).expect("save_to should succeed");
         let reloaded: Config =
             toml::from_str(&fs::read_to_string(&tmp).unwrap()).expect("saved TOML must parse");
@@ -579,5 +615,38 @@ mod tests {
         assert_eq!(reloaded.aliases[0].label, "GitHub");
         assert!(reloaded.is_app_hidden("Unwanted App"));
         assert_eq!(reloaded.custom_scan_dirs, vec![r"D:\Games\Portable"]);
+    }
+
+    #[test]
+    fn migrates_legacy_config_and_clipboard_db_when_new_path_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "darkcast_migration_test_{}",
+            std::process::id()
+        ));
+        let legacy = root.join("tinycast-win");
+        let new_dir = root.join("Darkcast");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&legacy).unwrap();
+
+        let mut old_cfg = Config::default();
+        old_cfg.aliases.push(AliasEntry {
+            keyword: "gh".to_string(),
+            target: "https://github.com".to_string(),
+            label: "GitHub".to_string(),
+        });
+        old_cfg.save_to(&legacy.join("config.toml")).unwrap();
+        fs::write(legacy.join("clipboard.db"), b"dummy-db").unwrap();
+
+        assert!(Config::migrate_legacy_dir(&legacy, &new_dir));
+        let migrated_raw = fs::read_to_string(new_dir.join("config.toml")).unwrap();
+        let migrated: Config = toml::from_str(&migrated_raw).unwrap();
+        assert_eq!(migrated.aliases.len(), 1);
+        assert_eq!(migrated.aliases[0].keyword, "gh");
+        assert!(new_dir.join("clipboard.db").is_file());
+
+        // Second run must NOT overwrite existing Darkcast config.
+        assert!(!Config::migrate_legacy_dir(&legacy, &new_dir));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

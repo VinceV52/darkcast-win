@@ -1,11 +1,15 @@
 [package]
-name = "tinycast-win"
-version = "1.0.0"
+name = "darkcast"
+version = "1.1.0"
 edition = "2024"
 description = "Ultra-lightweight native Windows command palette launcher built in Rust with zero Electron or AI bloat"
 license = "AGPL-3.0-only"
-repository = "https://github.com/YOUR_USERNAME/tinycast-win"
+repository = "https://github.com/YOUR_USERNAME/darkcast"
 readme = "README.md"
+
+[[bin]]
+name = "Darkcast"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }

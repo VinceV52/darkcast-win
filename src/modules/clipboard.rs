@@ -1,10 +1,11 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eframe::egui;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use rusqlite::{Connection, params};
@@ -22,11 +23,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::config::{ClipboardConfig, Config};
-use crate::modules::{LauncherModule, ModuleAction, ModuleResult, ModuleResultKind};
+use crate::modules::{
+    LauncherModule, ModuleAction, ModuleDescriptor, ModuleResult, ModuleResultKind,
+};
 use crate::win32;
 
 const WM_SHUTDOWN_CLIPBOARD: u32 = WM_APP + 10;
 const MAX_CLIP_BYTES: usize = 65_536;
+
+struct ClipboardHostContext {
+    config: ClipboardConfig,
+    ctx: egui::Context,
+}
+
+static HOST_CONTEXT: OnceLock<Mutex<ClipboardHostContext>> = OnceLock::new();
+
+/// Supplies the `egui::Context` and `ClipboardConfig` for lazy `ClipboardModule` construction.
+/// Does NOT spawn threads or allocate storage; disabled clipboard stays strictly zero-RAM.
+pub fn configure_host(config: ClipboardConfig, ctx: egui::Context) {
+    if let Some(slot) = HOST_CONTEXT.get() {
+        if let Ok(mut guard) = slot.lock() {
+            guard.config = config;
+            guard.ctx = ctx;
+        }
+    } else {
+        let _ = HOST_CONTEXT.set(Mutex::new(ClipboardHostContext { config, ctx }));
+    }
+}
+
+fn current_host() -> (ClipboardConfig, Option<egui::Context>) {
+    if let Some(slot) = HOST_CONTEXT.get()
+        && let Ok(guard) = slot.lock()
+    {
+        return (guard.config.clone(), Some(guard.ctx.clone()));
+    }
+    (ClipboardConfig::default(), None)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardEntry {
@@ -217,9 +249,10 @@ fn init_sqlite(
 
 struct SharedClipboardState {
     store: Mutex<ClipboardStore>,
-    ctx: egui::Context,
+    ctx: Option<egui::Context>,
     writing_self: AtomicBool,
     last_self_seq: AtomicU32,
+    shutdown_requested: AtomicBool,
 }
 
 struct ClipboardMatcher {
@@ -236,7 +269,7 @@ struct ClipboardRuntime {
 }
 
 impl ClipboardRuntime {
-    fn start(config: &ClipboardConfig, ctx: egui::Context) -> Self {
+    fn start(config: &ClipboardConfig, ctx: Option<egui::Context>) -> Self {
         let db_path = if config.persist_sqlite {
             Some(Config::clipboard_db_path())
         } else {
@@ -253,6 +286,7 @@ impl ClipboardRuntime {
             ctx,
             writing_self: AtomicBool::new(false),
             last_self_seq: AtomicU32::new(0),
+            shutdown_requested: AtomicBool::new(false),
         });
 
         let listener_hwnd = Arc::new(AtomicIsize::new(0));
@@ -260,7 +294,7 @@ impl ClipboardRuntime {
         let hwnd_thread = Arc::clone(&listener_hwnd);
 
         let thread = thread::Builder::new()
-            .name("tinycast-clipboard".to_string())
+            .name("darkcast-clipboard".to_string())
             .spawn(move || {
                 run_clipboard_listener(shared_thread, hwnd_thread);
             })
@@ -330,6 +364,7 @@ impl ClipboardRuntime {
 
 impl Drop for ClipboardRuntime {
     fn drop(&mut self) {
+        self.shared.shutdown_requested.store(true, Ordering::SeqCst);
         let raw = self.listener_hwnd.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut c_void);
@@ -344,52 +379,57 @@ impl Drop for ClipboardRuntime {
 }
 
 /// Pluggable Clipboard History module implementing `LauncherModule`.
-/// Spawns zero threads and opens zero SQLite files until `on_enable()` is invoked.
+/// Lazily constructed only when enabled; disabling stops the Win32 listener thread and drops all
+/// buffers and SQLite connections immediately.
 pub struct ClipboardModule {
     config: ClipboardConfig,
-    ctx: egui::Context,
+    ctx: Option<egui::Context>,
     runtime: Option<ClipboardRuntime>,
 }
 
 impl ClipboardModule {
-    pub fn new(config: ClipboardConfig, ctx: egui::Context) -> Self {
+    pub const DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+        id: "clipboard",
+        name: "Clipboard History",
+        description: "Passively capture text copies (up to 50 entries) with instant fuzzy search. Disabling stops background monitoring and frees RAM immediately.",
+        slash_command: Some("cb"),
+        default_enabled: true,
+        constructor: Self::build,
+    };
+
+    pub fn new() -> Self {
+        let (config, ctx) = current_host();
         Self {
             config,
             ctx,
             runtime: None,
         }
     }
+
+    fn build() -> Box<dyn LauncherModule> {
+        Box::new(Self::new())
+    }
+}
+
+impl Drop for ClipboardModule {
+    fn drop(&mut self) {
+        self.on_disable();
+    }
 }
 
 impl LauncherModule for ClipboardModule {
-    fn id(&self) -> &'static str {
-        "clipboard"
-    }
-
-    fn name(&self) -> &'static str {
-        "Clipboard History"
-    }
-
-    fn description(&self) -> &'static str {
-        "Passively capture text copies (up to 50 entries) with instant fuzzy search. Disabling stops background monitoring immediately."
-    }
-
-    fn slash_command(&self) -> Option<&'static str> {
-        Some("cb")
-    }
-
-    fn default_enabled(&self) -> bool {
-        true
-    }
-
     fn on_enable(&mut self) {
         if self.runtime.is_none() {
+            let (config, ctx) = current_host();
+            self.config = config;
+            self.ctx = ctx;
             self.runtime = Some(ClipboardRuntime::start(&self.config, self.ctx.clone()));
         }
     }
 
     fn on_disable(&mut self) {
-        // Dropping ClipboardRuntime immediately stops the Win32 listener thread & closes SQLite.
+        // Dropping ClipboardRuntime posts WM_SHUTDOWN_CLIPBOARD, joins the listener thread,
+        // calls RemoveClipboardFormatListener, and closes SQLite.
         self.runtime = None;
     }
 
@@ -417,7 +457,7 @@ impl LauncherModule for ClipboardModule {
                     None
                 };
                 ModuleResult {
-                    module_id: self.id(),
+                    module_id: Self::DESCRIPTOR.id,
                     action_id: entry.text,
                     title: entry.preview,
                     subtitle: format!(
@@ -448,7 +488,7 @@ fn run_clipboard_listener(shared: Arc<SharedClipboardState>, hwnd_slot: Arc<Atom
             return;
         };
 
-        let class_name = w!("TinycastWinClipboardListenerClass");
+        let class_name = w!("DarkcastClipboardListenerClass");
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(clipboard_wnd_proc),
             hInstance: hmodule.into(),
@@ -460,7 +500,7 @@ fn run_clipboard_listener(shared: Arc<SharedClipboardState>, hwnd_slot: Arc<Atom
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("tinycast-win clipboard"),
+            w!("Darkcast clipboard"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -474,16 +514,20 @@ fn run_clipboard_listener(shared: Arc<SharedClipboardState>, hwnd_slot: Arc<Atom
             return;
         };
 
-        let state_ptr = Arc::into_raw(shared);
+        let state_ptr = Arc::into_raw(Arc::clone(&shared));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
 
         let listener_added = AddClipboardFormatListener(hwnd).is_ok();
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if !shared.shutdown_requested.load(Ordering::SeqCst) {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            let _ = DestroyWindow(hwnd);
         }
 
         if listener_added {
@@ -515,8 +559,9 @@ unsafe extern "system" fn clipboard_wnd_proc(
                         && let Some(text) = win32::get_clipboard_text()
                         && let Ok(mut store) = shared.store.lock()
                         && store.record(text)
+                        && let Some(ctx) = &shared.ctx
                     {
-                        shared.ctx.request_repaint();
+                        ctx.request_repaint();
                     }
                 }
                 return LRESULT(0);
@@ -570,7 +615,7 @@ mod tests {
     #[test]
     fn sqlite_store_persists_and_prunes_across_reopen() {
         let temp_path = std::env::temp_dir().join(format!(
-            "tinycast_win_clip_test_{}.db",
+            "darkcast_clip_test_{}.db",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&temp_path);

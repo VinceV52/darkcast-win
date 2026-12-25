@@ -22,7 +22,7 @@ impl SurfaceTextures {
             wrap_mode: egui::TextureWrapMode::ClampToEdge,
             mipmap_mode: None,
         };
-        let glass_tex = ctx.load_texture("tinycast_neo_glass_sheen", img, opts);
+        let glass_tex = ctx.load_texture("darkcast_neo_glass_sheen", img, opts);
         Self { glass_tex }
     }
 

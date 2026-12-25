@@ -2,7 +2,7 @@ use eframe::egui;
 
 use crate::app::PaletteTheme;
 use crate::config::{AliasEntry, Config, HotkeySpec};
-use crate::modules::ModuleDescriptor;
+use crate::modules::ModuleStatus;
 use crate::win32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +117,7 @@ impl SettingsState {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         config: &mut Config,
-        modules: &[ModuleDescriptor],
+        modules: &[ModuleStatus],
     ) -> SettingsActions {
         let mut actions = SettingsActions::default();
 
@@ -272,7 +272,7 @@ impl SettingsState {
         if render_setting_toggle_row(
             ui,
             "Start at Login",
-            "Automatically launch tinycast-win in the tray when you sign in (HKCU Run, no UAC).",
+            "Automatically launch Darkcast in the tray when you sign in (HKCU Run, no UAC).",
             &mut start_at_login,
         ) {
             actions.start_at_login_toggled = Some(start_at_login);
@@ -756,7 +756,7 @@ impl SettingsState {
         self.render_hotkey_row(
             ui,
             "Toggle Launcher",
-            "Global shortcut to summon or hide tinycast-win from any app.",
+            "Global shortcut to summon or hide Darkcast from any app.",
             &config.general.hotkey,
             RecordingTarget::ToggleLauncher,
             false,
@@ -906,7 +906,7 @@ impl SettingsState {
     fn render_modules_tab(
         &mut self,
         ui: &mut egui::Ui,
-        modules: &[ModuleDescriptor],
+        modules: &[ModuleStatus],
         actions: &mut SettingsActions,
     ) {
         if modules.is_empty() {
@@ -921,8 +921,9 @@ impl SettingsState {
             return;
         }
 
-        for desc in modules {
-            let mut enabled = desc.enabled;
+        for status in modules {
+            let desc = status.descriptor;
+            let mut enabled = status.enabled;
             let mut changed = false;
 
             egui::Frame::NONE
