@@ -1,0 +1,25 @@
+# Rust build artifacts & binaries
+/target/
+**/*.rs.bk
+*.exe
+*.pdb
+
+# Local user config & runtime databases
+config.toml
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Environment & editor settings
+.env
+.env.*
+.vscode/
+
+# OS metadata junk
+Thumbs.db
+.DS_Store
+desktop.ini
