@@ -15,16 +15,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::config::{Config, HotkeySpec};
+use crate::win32;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_SHUTDOWN_HOST: u32 = WM_APP + 2;
@@ -69,6 +70,7 @@ struct HostState {
     clipboard_hotkey: Option<HotkeySpec>,
     clipboard_enabled: bool,
     taskbar_created_msg: u32,
+    tray_icon: Option<HICON>,
 }
 
 pub struct HotkeyTrayHost {
@@ -229,6 +231,7 @@ fn run_win32_host(
         };
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let tray_icon = win32::create_tray_hicon();
         let state = Box::new(HostState {
             tx,
             ctx,
@@ -238,6 +241,7 @@ fn run_win32_host(
             clipboard_hotkey,
             clipboard_enabled,
             taskbar_created_msg,
+            tray_icon,
         });
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -254,7 +258,7 @@ fn run_win32_host(
             let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_CLIPBOARD, cb_hk.modifiers, cb_hk.vk);
         }
 
-        add_or_update_tray_icon(hwnd, &primary_label, true);
+        add_or_update_tray_icon(hwnd, tray_icon, &primary_label, true);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -265,6 +269,9 @@ fn run_win32_host(
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_CLIPBOARD);
         remove_tray_icon(hwnd);
+        if let Some(icon) = tray_icon {
+            let _ = DestroyIcon(icon);
+        }
 
         host_hwnd_slot.store(0, Ordering::Release);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -343,7 +350,7 @@ unsafe fn apply_hotkey_update(hwnd: HWND, state: &mut HostState, req: HotkeyUpda
         if state.primary_label != req.primary_label {
             state.primary_label = req.primary_label;
             unsafe {
-                add_or_update_tray_icon(hwnd, &state.primary_label, false);
+                add_or_update_tray_icon(hwnd, state.tray_icon, &state.primary_label, false);
             }
         }
 
@@ -353,8 +360,14 @@ unsafe fn apply_hotkey_update(hwnd: HWND, state: &mut HostState, req: HotkeyUpda
     let _ = req.reply_tx.send(result);
 }
 
-unsafe fn add_or_update_tray_icon(hwnd: HWND, hotkey_label: &str, add: bool) {
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+unsafe fn add_or_update_tray_icon(
+    hwnd: HWND,
+    custom_icon: Option<HICON>,
+    hotkey_label: &str,
+    add: bool,
+) {
+    let icon = custom_icon
+        .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() });
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -444,8 +457,9 @@ unsafe extern "system" fn host_wnd_proc(
 
         if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
             let label = state.primary_label.clone();
+            let icon = state.tray_icon;
             unsafe {
-                add_or_update_tray_icon(hwnd, &label, true);
+                add_or_update_tray_icon(hwnd, icon, &label, true);
             }
             return LRESULT(0);
         }

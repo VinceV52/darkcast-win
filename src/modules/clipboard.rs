@@ -394,6 +394,7 @@ impl ClipboardModule {
         description: "Passively capture text copies (up to 50 entries) with instant fuzzy search. Disabling stops background monitoring and frees RAM immediately.",
         slash_command: Some("cb"),
         default_enabled: true,
+        immediate_slash: false,
         constructor: Self::build,
     };
 

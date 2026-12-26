@@ -1,7 +1,7 @@
 use eframe::egui;
 
 use crate::app::PaletteTheme;
-use crate::config::{AliasEntry, Config, HotkeySpec};
+use crate::config::{AliasEntry, ColorFormat, Config, HotkeySpec, ScreenshotFormat};
 use crate::modules::ModuleStatus;
 use crate::win32;
 
@@ -30,6 +30,9 @@ impl SettingsTab {
 pub enum RecordingTarget {
     ToggleLauncher,
     ClipboardHistory,
+    Screenshot,
+    ColorPicker,
+    Ocr,
 }
 
 #[derive(Debug, Default)]
@@ -38,6 +41,11 @@ pub struct SettingsActions {
     pub start_at_login_toggled: Option<bool>,
     pub reindex_requested: bool,
     pub hotkeys_changed: Option<(String, String)>,
+    pub screenshot_config_changed: bool,
+    pub screenshot_hotkey_changed: Option<String>,
+    pub color_picker_config_changed: bool,
+    pub color_picker_hotkey_changed: Option<String>,
+    pub ocr_hotkey_changed: Option<String>,
     pub module_toggled: Option<(&'static str, bool)>,
     pub close_settings: bool,
 }
@@ -56,6 +64,12 @@ pub struct SettingsState {
     pub recording: Option<RecordingTarget>,
     pub hotkey_error: Option<String>,
     pub hotkey_status: Option<String>,
+    pub screenshot_hotkey_error: Option<String>,
+    pub screenshot_hotkey_status: Option<String>,
+    pub color_picker_hotkey_error: Option<String>,
+    pub color_picker_hotkey_status: Option<String>,
+    pub ocr_hotkey_error: Option<String>,
+    pub ocr_hotkey_status: Option<String>,
     pub startup_error: Option<String>,
 }
 
@@ -75,6 +89,12 @@ impl Default for SettingsState {
             recording: None,
             hotkey_error: None,
             hotkey_status: None,
+            screenshot_hotkey_error: None,
+            screenshot_hotkey_status: None,
+            color_picker_hotkey_error: None,
+            color_picker_hotkey_status: None,
+            ocr_hotkey_error: None,
+            ocr_hotkey_status: None,
             startup_error: None,
         }
     }
@@ -88,6 +108,12 @@ impl SettingsState {
         self.scan_dir_error = None;
         self.hotkey_error = None;
         self.hotkey_status = None;
+        self.screenshot_hotkey_error = None;
+        self.screenshot_hotkey_status = None;
+        self.color_picker_hotkey_error = None;
+        self.color_picker_hotkey_status = None;
+        self.ocr_hotkey_error = None;
+        self.ocr_hotkey_status = None;
         self.startup_error = None;
         self.focus_alias_keyword = false;
     }
@@ -177,7 +203,7 @@ impl SettingsState {
                 SettingsTab::General => self.render_general_tab(ui, config, &mut actions),
                 SettingsTab::Aliases => self.render_aliases_tab(ui, config, &mut actions),
                 SettingsTab::Hotkeys => self.render_hotkeys_tab(ui, config, &mut actions),
-                SettingsTab::Modules => self.render_modules_tab(ui, modules, &mut actions),
+                SettingsTab::Modules => self.render_modules_tab(ui, config, modules, &mut actions),
             });
 
         ui.add_space(6.0);
@@ -246,19 +272,58 @@ impl SettingsState {
 
         if cancelled {
             self.recording = None;
-            self.hotkey_error = None;
-            self.hotkey_status = None;
+            match target {
+                RecordingTarget::Screenshot => {
+                    self.screenshot_hotkey_error = None;
+                    self.screenshot_hotkey_status = None;
+                }
+                RecordingTarget::ColorPicker => {
+                    self.color_picker_hotkey_error = None;
+                    self.color_picker_hotkey_status = None;
+                }
+                RecordingTarget::Ocr => {
+                    self.ocr_hotkey_error = None;
+                    self.ocr_hotkey_status = None;
+                }
+                RecordingTarget::ToggleLauncher | RecordingTarget::ClipboardHistory => {
+                    self.hotkey_error = None;
+                    self.hotkey_status = None;
+                }
+            }
         } else if let Some(combo) = recorded_combo {
             self.recording = None;
-            self.hotkey_error = None;
-            let (new_primary, new_clipboard) = match target {
-                RecordingTarget::ToggleLauncher => (combo, config.modules.clipboard.hotkey.clone()),
-                RecordingTarget::ClipboardHistory => (config.general.hotkey.clone(), combo),
-            };
-            actions.hotkeys_changed = Some((new_primary, new_clipboard));
+            match target {
+                RecordingTarget::ToggleLauncher => {
+                    self.hotkey_error = None;
+                    actions.hotkeys_changed = Some((combo, config.modules.clipboard.hotkey.clone()));
+                }
+                RecordingTarget::ClipboardHistory => {
+                    self.hotkey_error = None;
+                    actions.hotkeys_changed = Some((config.general.hotkey.clone(), combo));
+                }
+                RecordingTarget::Screenshot => {
+                    self.screenshot_hotkey_error = None;
+                    actions.screenshot_hotkey_changed = Some(combo);
+                }
+                RecordingTarget::ColorPicker => {
+                    self.color_picker_hotkey_error = None;
+                    actions.color_picker_hotkey_changed = Some(combo);
+                }
+                RecordingTarget::Ocr => {
+                    self.ocr_hotkey_error = None;
+                    actions.ocr_hotkey_changed = Some(combo);
+                }
+            }
         } else if missing_modifier {
-            self.hotkey_error =
-                Some("Hold Alt, Ctrl, or Shift together with a key (Esc to cancel).".to_string());
+            let msg = "Hold Alt, Ctrl, or Shift together with a key (Esc to cancel).".to_string();
+            match target {
+                RecordingTarget::Screenshot => self.screenshot_hotkey_error = Some(msg),
+                RecordingTarget::ColorPicker => self.color_picker_hotkey_error = Some(msg),
+                RecordingTarget::Ocr => self.ocr_hotkey_error = Some(msg),
+                RecordingTarget::ToggleLauncher | RecordingTarget::ClipboardHistory => {
+                    self.hotkey_error = Some(msg);
+                }
+            }
         }
     }
 
@@ -906,6 +971,7 @@ impl SettingsState {
     fn render_modules_tab(
         &mut self,
         ui: &mut egui::Ui,
+        config: &mut Config,
         modules: &[ModuleStatus],
         actions: &mut SettingsActions,
     ) {
@@ -981,6 +1047,18 @@ impl SettingsState {
                             }
                         });
                     });
+
+                    // Inline configuration sub-panels for enabled ShareX-replacement modules.
+                    if status.enabled {
+                        match desc.id {
+                            "screenshot" => self.render_screenshot_subpanel(ui, config, actions),
+                            "color_picker" => {
+                                self.render_color_picker_subpanel(ui, config, actions);
+                            }
+                            "ocr" => self.render_ocr_subpanel(ui, config, actions),
+                            _ => {}
+                        }
+                    }
                 });
 
             if changed {
@@ -989,6 +1067,368 @@ impl SettingsState {
 
             ui.add_space(8.0);
         }
+    }
+
+    fn render_screenshot_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        // 1. Save Folder
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Save Folder")
+                    .size(12.0)
+                    .color(PaletteTheme::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            let field_w = ui.available_width().max(120.0);
+            let resp = ui.add_sized(
+                [field_w, 26.0],
+                egui::TextEdit::singleline(&mut config.screenshot.save_dir)
+                    .font(egui::FontId::proportional(12.0))
+                    .hint_text(r"Pictures\Darkcast"),
+            );
+            if resp.changed() {
+                actions.screenshot_config_changed = true;
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Output Format (PNG / JPG / WebP)
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Output Format")
+                    .size(12.0)
+                    .color(PaletteTheme::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for fmt in ScreenshotFormat::ALL.into_iter().rev() {
+                    let selected = config.screenshot.format == fmt;
+                    let fill = if selected {
+                        egui::Color32::from_rgba_unmultiplied_const(200, 16, 46, 56)
+                    } else {
+                        PaletteTheme::CONTROL_SURFACE
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied_const(230, 48, 72, 130),
+                        )
+                    } else {
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 18),
+                        )
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(fmt.label())
+                                    .size(11.5)
+                                    .color(if selected {
+                                        PaletteTheme::TEXT_PRIMARY
+                                    } else {
+                                        PaletteTheme::TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(6)),
+                        )
+                        .clicked()
+                        && !selected
+                    {
+                        config.screenshot.format = fmt;
+                        actions.screenshot_config_changed = true;
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Capture Shortcut
+        let mut clear_ss = false;
+        let mut toggle_rec_ss = false;
+        render_inline_module_hotkey_row(
+            ui,
+            "Capture Shortcut",
+            &config.screenshot.hotkey,
+            self.recording == Some(RecordingTarget::Screenshot),
+            &self.screenshot_hotkey_error,
+            &self.screenshot_hotkey_status,
+            &mut toggle_rec_ss,
+            &mut clear_ss,
+        );
+        if toggle_rec_ss {
+            self.recording = if self.recording == Some(RecordingTarget::Screenshot) {
+                None
+            } else {
+                Some(RecordingTarget::Screenshot)
+            };
+            self.screenshot_hotkey_error = None;
+            self.screenshot_hotkey_status = None;
+        }
+        if clear_ss {
+            self.screenshot_hotkey_error = None;
+            actions.screenshot_hotkey_changed = Some(String::new());
+        }
+    }
+
+    fn render_color_picker_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        // 1. Output Format (HEX / RGB / HSL)
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Output Format")
+                    .size(12.0)
+                    .color(PaletteTheme::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for fmt in ColorFormat::ALL.into_iter().rev() {
+                    let selected = config.color_picker.format == fmt;
+                    let fill = if selected {
+                        egui::Color32::from_rgba_unmultiplied_const(200, 16, 46, 56)
+                    } else {
+                        PaletteTheme::CONTROL_SURFACE
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied_const(230, 48, 72, 130),
+                        )
+                    } else {
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 18),
+                        )
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(fmt.label())
+                                    .size(11.5)
+                                    .color(if selected {
+                                        PaletteTheme::TEXT_PRIMARY
+                                    } else {
+                                        PaletteTheme::TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(6)),
+                        )
+                        .clicked()
+                        && !selected
+                    {
+                        config.color_picker.format = fmt;
+                        actions.color_picker_config_changed = true;
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Color Picker Shortcut
+        let mut clear_cp = false;
+        let mut toggle_rec_cp = false;
+        render_inline_module_hotkey_row(
+            ui,
+            "Picker Shortcut",
+            &config.color_picker.hotkey,
+            self.recording == Some(RecordingTarget::ColorPicker),
+            &self.color_picker_hotkey_error,
+            &self.color_picker_hotkey_status,
+            &mut toggle_rec_cp,
+            &mut clear_cp,
+        );
+        if toggle_rec_cp {
+            self.recording = if self.recording == Some(RecordingTarget::ColorPicker) {
+                None
+            } else {
+                Some(RecordingTarget::ColorPicker)
+            };
+            self.color_picker_hotkey_error = None;
+            self.color_picker_hotkey_status = None;
+        }
+        if clear_cp {
+            self.color_picker_hotkey_error = None;
+            actions.color_picker_hotkey_changed = Some(String::new());
+        }
+    }
+
+    fn render_ocr_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        let mut clear_ocr = false;
+        let mut toggle_rec_ocr = false;
+        render_inline_module_hotkey_row(
+            ui,
+            "OCR Shortcut",
+            &config.ocr.hotkey,
+            self.recording == Some(RecordingTarget::Ocr),
+            &self.ocr_hotkey_error,
+            &self.ocr_hotkey_status,
+            &mut toggle_rec_ocr,
+            &mut clear_ocr,
+        );
+        if toggle_rec_ocr {
+            self.recording = if self.recording == Some(RecordingTarget::Ocr) {
+                None
+            } else {
+                Some(RecordingTarget::Ocr)
+            };
+            self.ocr_hotkey_error = None;
+            self.ocr_hotkey_status = None;
+        }
+        if clear_ocr {
+            self.ocr_hotkey_error = None;
+            actions.ocr_hotkey_changed = Some(String::new());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_module_hotkey_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    current_hotkey: &str,
+    is_recording: bool,
+    error: &Option<String>,
+    status: &Option<String>,
+    out_toggle_record: &mut bool,
+    out_clear: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .size(12.0)
+                .color(PaletteTheme::TEXT_SECONDARY),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let rec_label = if is_recording {
+                "Press keys..."
+            } else {
+                "Record Shortcut"
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(rec_label)
+                            .size(11.5)
+                            .color(PaletteTheme::TEXT_PRIMARY),
+                    )
+                    .fill(if is_recording {
+                        egui::Color32::from_rgba_unmultiplied_const(200, 16, 46, 56)
+                    } else {
+                        PaletteTheme::CONTROL_SURFACE
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if is_recording {
+                            PaletteTheme::ACCENT
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 22)
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(7)),
+                )
+                .clicked()
+            {
+                *out_toggle_record = true;
+            }
+
+            if !current_hotkey.trim().is_empty() && !is_recording {
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Clear")
+                                .size(11.0)
+                                .color(PaletteTheme::TEXT_TERTIARY),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    *out_clear = true;
+                }
+            }
+
+            ui.add_space(8.0);
+            let display = if current_hotkey.trim().is_empty() {
+                "Unassigned"
+            } else {
+                current_hotkey
+            };
+            egui::Frame::NONE
+                .fill(PaletteTheme::CONTROL_SURFACE)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(display)
+                            .size(11.5)
+                            .monospace()
+                            .color(if current_hotkey.trim().is_empty() {
+                                PaletteTheme::TEXT_TERTIARY
+                            } else {
+                                PaletteTheme::TEXT_PRIMARY
+                            }),
+                    );
+                });
+        });
+    });
+
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        render_error_banner(ui, err);
+    } else if let Some(msg) = status {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(msg)
+                .size(11.5)
+                .color(PaletteTheme::TEXT_SECONDARY),
+        );
     }
 }
 

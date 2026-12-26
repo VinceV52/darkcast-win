@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use directories::BaseDirs;
+use directories::{BaseDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_BACK, VK_DELETE,
@@ -18,6 +18,9 @@ pub struct Config {
     pub general: GeneralConfig,
     pub launcher: LauncherConfig,
     pub modules: ModulesConfig,
+    pub screenshot: ScreenshotConfig,
+    pub color_picker: ColorPickerConfig,
+    pub ocr: OcrConfig,
     pub aliases: Vec<AliasEntry>,
     pub hidden_apps: Vec<String>,
     pub custom_scan_dirs: Vec<String>,
@@ -86,6 +89,118 @@ pub struct ClipboardConfig {
     pub prefix: String,
     pub max_entries: usize,
     pub persist_sqlite: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    #[default]
+    Png,
+    Jpg,
+    Webp,
+}
+
+impl ScreenshotFormat {
+    pub const ALL: [Self; 3] = [Self::Png, Self::Jpg, Self::Webp];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpg => "JPG",
+            Self::Webp => "WebP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotConfig {
+    pub save_dir: String,
+    pub format: ScreenshotFormat,
+    pub hotkey: String,
+}
+
+impl ScreenshotConfig {
+    pub fn default_save_dir() -> String {
+        if let Some(user_dirs) = UserDirs::new()
+            && let Some(pictures) = user_dirs.picture_dir()
+        {
+            return pictures.join("Darkcast").to_string_lossy().to_string();
+        }
+        Config::data_dir()
+            .join("Screenshots")
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+impl Default for ScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            save_dir: Self::default_save_dir(),
+            format: ScreenshotFormat::Png,
+            hotkey: "Alt+Shift+S".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl ColorFormat {
+    pub const ALL: [Self; 3] = [Self::Hex, Self::Rgb, Self::Hsl];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorPickerConfig {
+    pub format: ColorFormat,
+    pub hotkey: String,
+}
+
+impl Default for ColorPickerConfig {
+    fn default() -> Self {
+        Self {
+            format: ColorFormat::Hex,
+            hotkey: "Alt+Shift+C".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    pub hotkey: String,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: "Alt+Shift+O".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +626,9 @@ impl Config {
         self.modules.clipboard.max_entries = self.modules.clipboard.max_entries.clamp(5, 500);
         if self.modules.clipboard.prefix.is_empty() {
             self.modules.clipboard.prefix = "cb ".to_string();
+        }
+        if self.screenshot.save_dir.trim().is_empty() {
+            self.screenshot.save_dir = ScreenshotConfig::default_save_dir();
         }
         self.aliases
             .retain(|a| !a.keyword.trim().is_empty() && !a.target.trim().is_empty());

@@ -11,6 +11,9 @@ use crate::icons::IconCache;
 use crate::indexer::{AppEntry, AppMatcher, EntryKind, spawn_indexer};
 use crate::modules::calc::CalculatorModule;
 use crate::modules::clipboard::ClipboardModule;
+use crate::modules::color_picker::ColorPickerModule;
+use crate::modules::ocr::OcrModule;
+use crate::modules::screenshot::ScreenshotModule;
 use crate::modules::{ModuleAction, ModuleRegistry, ModuleResult, ModuleResultKind};
 use crate::settings::{SettingsActions, SettingsState, SettingsTab};
 use crate::surface::{SurfaceTextures, paint_blood_drop};
@@ -236,16 +239,22 @@ impl DarkcastApp {
         let icon_cache = IconCache::new(cc.egui_ctx.clone());
         let surfaces = SurfaceTextures::new(&cc.egui_ctx);
 
-        // Configure host handle for lazy clipboard construction (zero threads/RAM when disabled).
+        // Configure lightweight host handles for lazy module construction (zero RAM when off).
         crate::modules::clipboard::configure_host(
             config.modules.clipboard.clone(),
             cc.egui_ctx.clone(),
         );
+        crate::modules::screenshot::configure_host(config.screenshot.clone());
+        crate::modules::color_picker::configure_host(config.color_picker.clone());
+        crate::modules::ocr::configure_host(config.ocr.clone());
 
         // Register all pluggable module descriptors; disabled modules stay `None` (zero RAM).
         let mut modules = ModuleRegistry::new();
         modules.register(CalculatorModule::DESCRIPTOR, &config);
         modules.register(ClipboardModule::DESCRIPTOR, &config);
+        modules.register(ScreenshotModule::DESCRIPTOR, &config);
+        modules.register(ColorPickerModule::DESCRIPTOR, &config);
+        modules.register(OcrModule::DESCRIPTOR, &config);
 
         Self {
             config,
@@ -635,6 +644,15 @@ impl DarkcastApp {
                 self.last_anim_tick = Some(Instant::now());
                 ctx.request_repaint();
             }
+            ModuleAction::TriggerModule {
+                module_id,
+                action_id,
+            } => {
+                let next = self.modules.execute(module_id, &action_id);
+                if !matches!(next, ModuleAction::TriggerModule { .. }) {
+                    self.perform_module_action(ctx, next);
+                }
+            }
             ModuleAction::ReloadIndex => {
                 self.trigger_reindex(ctx);
                 self.hide_palette(ctx);
@@ -723,6 +741,24 @@ impl DarkcastApp {
 
         if let Some((module_id, enabled)) = actions.module_toggled {
             self.config.modules.set_enabled(module_id, enabled);
+            match module_id {
+                "screenshot" => {
+                    crate::modules::screenshot::configure_host(self.config.screenshot.clone());
+                    self.settings_state.screenshot_hotkey_error = None;
+                    self.settings_state.screenshot_hotkey_status = None;
+                }
+                "color_picker" => {
+                    crate::modules::color_picker::configure_host(self.config.color_picker.clone());
+                    self.settings_state.color_picker_hotkey_error = None;
+                    self.settings_state.color_picker_hotkey_status = None;
+                }
+                "ocr" => {
+                    crate::modules::ocr::configure_host(self.config.ocr.clone());
+                    self.settings_state.ocr_hotkey_error = None;
+                    self.settings_state.ocr_hotkey_status = None;
+                }
+                _ => {}
+            }
             self.modules.set_enabled(module_id, enabled);
             if !enabled {
                 self.pending_working_set_trim = true;
@@ -738,6 +774,79 @@ impl DarkcastApp {
                 self.settings_state.hotkey_error = Some(err);
             }
             should_save = true;
+        }
+
+        if actions.screenshot_config_changed {
+            let _ = crate::modules::screenshot::update_live_config(
+                self.config.screenshot.clone(),
+                false,
+            );
+            should_save = true;
+        }
+
+        if let Some(new_ss_hotkey) = actions.screenshot_hotkey_changed {
+            let mut candidate = self.config.screenshot.clone();
+            candidate.hotkey = new_ss_hotkey.clone();
+            match crate::modules::screenshot::update_live_config(candidate, true) {
+                Ok(()) => {
+                    self.config.screenshot.hotkey = new_ss_hotkey;
+                    self.settings_state.screenshot_hotkey_error = None;
+                    self.settings_state.screenshot_hotkey_status =
+                        Some("Screenshot shortcut saved and active.".to_string());
+                    should_save = true;
+                }
+                Err(err) => {
+                    crate::modules::screenshot::configure_host(self.config.screenshot.clone());
+                    self.settings_state.screenshot_hotkey_status = None;
+                    self.settings_state.screenshot_hotkey_error = Some(err);
+                }
+            }
+        }
+
+        if actions.color_picker_config_changed {
+            let _ = crate::modules::color_picker::update_live_config(
+                self.config.color_picker.clone(),
+                false,
+            );
+            should_save = true;
+        }
+
+        if let Some(new_cp_hotkey) = actions.color_picker_hotkey_changed {
+            let mut candidate = self.config.color_picker.clone();
+            candidate.hotkey = new_cp_hotkey.clone();
+            match crate::modules::color_picker::update_live_config(candidate, true) {
+                Ok(()) => {
+                    self.config.color_picker.hotkey = new_cp_hotkey;
+                    self.settings_state.color_picker_hotkey_error = None;
+                    self.settings_state.color_picker_hotkey_status =
+                        Some("Color Picker shortcut saved and active.".to_string());
+                    should_save = true;
+                }
+                Err(err) => {
+                    crate::modules::color_picker::configure_host(self.config.color_picker.clone());
+                    self.settings_state.color_picker_hotkey_status = None;
+                    self.settings_state.color_picker_hotkey_error = Some(err);
+                }
+            }
+        }
+
+        if let Some(new_ocr_hotkey) = actions.ocr_hotkey_changed {
+            let mut candidate = self.config.ocr.clone();
+            candidate.hotkey = new_ocr_hotkey.clone();
+            match crate::modules::ocr::update_live_config(candidate, true) {
+                Ok(()) => {
+                    self.config.ocr.hotkey = new_ocr_hotkey;
+                    self.settings_state.ocr_hotkey_error = None;
+                    self.settings_state.ocr_hotkey_status =
+                        Some("OCR shortcut saved and active.".to_string());
+                    should_save = true;
+                }
+                Err(err) => {
+                    crate::modules::ocr::configure_host(self.config.ocr.clone());
+                    self.settings_state.ocr_hotkey_status = None;
+                    self.settings_state.ocr_hotkey_error = Some(err);
+                }
+            }
         }
 
         if let Some((new_primary, new_clipboard)) = actions.hotkeys_changed {

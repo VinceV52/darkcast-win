@@ -2,8 +2,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr::copy_nonoverlapping;
+use std::ptr::{copy_nonoverlapping, null_mut};
 
+use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
@@ -12,7 +13,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, ReleaseDC,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -21,25 +24,130 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
-    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, GCLP_HBRBACKGROUND,
+    GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICONINFO, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
+    WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Decodes the embedded `assets/icon.png` into a compact 64x64 `egui::IconData` for the
+/// `eframe` viewport and immediately drops the full decoded image buffer.
+pub fn load_app_viewport_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(EMBEDDED_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let resized = img
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    drop(img);
+    Some(egui::IconData {
+        rgba: resized.into_raw(),
+        width: 64,
+        height: 64,
+    })
+}
+
+/// Decodes the embedded `assets/icon.png` into a crisp 32x32 32-bit BGRA Win32 `HICON` for the
+/// system tray (and drops the temporary decoded image and bitmaps immediately).
+/// Caller owns the returned `HICON` and must free it with `DestroyIcon` on shutdown.
+pub fn create_tray_hicon() -> Option<HICON> {
+    let img = image::load_from_memory_with_format(EMBEDDED_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = img
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    drop(img);
+
+    let width = rgba.width();
+    let height = rgba.height();
+    let raw = rgba.into_raw();
+
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // Top-down 32-bit BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let screen_dc = GetDC(None);
+        let mut bits: *mut c_void = null_mut();
+        let color_bmp = CreateDIBSection(
+            Some(screen_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .ok();
+        ReleaseDC(None, screen_dc);
+
+        let color_bmp = color_bmp?;
+        if color_bmp.is_invalid() || bits.is_null() {
+            if !color_bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            }
+            return None;
+        }
+
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), raw.len());
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+        drop(raw);
+
+        // 1-bit monochrome mask (all zeroes => full alpha channel from the 32-bit color bitmap).
+        let mask_bytes = vec![0u8; ((width as usize).div_ceil(8) * (height as usize)).max(4)];
+        let mask_bmp = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            1,
+            Some(mask_bytes.as_ptr().cast()),
+        );
+        drop(mask_bytes);
+
+        let icon_info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = CreateIconIndirect(&icon_info).ok();
+
+        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        if !mask_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        }
+
+        hicon.filter(|h| !h.is_invalid())
+    }
+}
 
 /// Converts a Rust string slice to a null-terminated UTF-16 vector.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -442,6 +550,93 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
 pub fn trim_working_set() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Returns a local timestamp string formatted as `YYYY-MM-DD_HH-MM-SS` using Win32 `GetLocalTime`.
+pub fn local_timestamp_filename_part() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+/// Copies a top-down 32-bit BGRA image to the Windows clipboard as `CF_DIB` (bottom-up 32-bit
+/// `BITMAPINFOHEADER` + pixels) so it can be pasted immediately into any Windows application.
+pub fn set_clipboard_dib_bgra(width: u32, height: u32, top_down_bgra: &[u8]) -> Result<(), String> {
+    let row_bytes = (width as usize).checked_mul(4).ok_or("image width overflow")?;
+    let pixel_bytes = row_bytes
+        .checked_mul(height as usize)
+        .ok_or("image height overflow")?;
+    if width == 0 || height == 0 || top_down_bgra.len() < pixel_bytes {
+        return Err("invalid BGRA buffer dimensions".to_string());
+    }
+
+    let header_size = size_of::<BITMAPINFOHEADER>();
+    let total_bytes = header_size
+        .checked_add(pixel_bytes)
+        .ok_or("clipboard DIB size overflow")?;
+
+    let header = BITMAPINFOHEADER {
+        biSize: header_size as u32,
+        biWidth: width as i32,
+        biHeight: height as i32, // Positive height => standard bottom-up DIB for maximum app compatibility.
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: pixel_bytes as u32,
+        ..Default::default()
+    };
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
+            return Err("failed to open Windows clipboard".to_string());
+        }
+
+        let res = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+            let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("GlobalLock returned null".to_string());
+            }
+
+            let dst = ptr.cast::<u8>();
+            copy_nonoverlapping((&raw const header).cast::<u8>(), dst, header_size);
+
+            // Write rows bottom-up (y = height - 1 down to 0) into the DIB payload.
+            let dst_pixels = dst.add(header_size);
+            for dst_y in 0..(height as usize) {
+                let src_y = (height as usize - 1) - dst_y;
+                let src_row = top_down_bgra.as_ptr().add(src_y * row_bytes);
+                let dst_row = dst_pixels.add(dst_y * row_bytes);
+                copy_nonoverlapping(src_row, dst_row, row_bytes);
+            }
+
+            let _ = GlobalUnlock(hmem);
+
+            if let Err(e) = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("SetClipboardData(CF_DIB) failed: {e}"));
+            }
+
+            Ok(())
+        })();
+
+        let _ = CloseClipboard();
+        res
     }
 }
 

@@ -45,6 +45,7 @@ impl CalculatorModule {
         description: "Evaluate math expressions, percentages, bases, and unit conversions live in search.",
         slash_command: Some("calc"),
         default_enabled: true,
+        immediate_slash: false,
         constructor: Self::build,
     };
 

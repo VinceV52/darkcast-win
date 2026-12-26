@@ -1,5 +1,8 @@
 pub mod calc;
 pub mod clipboard;
+pub mod color_picker;
+pub mod ocr;
+pub mod screenshot;
 
 use crate::config::Config;
 use crate::settings::SettingsTab;
@@ -28,6 +31,10 @@ pub enum ModuleAction {
     CopyAndHide(String),
     OpenSettingsTab(SettingsTab),
     SetQuery(String),
+    TriggerModule {
+        module_id: &'static str,
+        action_id: String,
+    },
     ReloadIndex,
     Quit,
     None,
@@ -54,6 +61,9 @@ pub struct ModuleDescriptor {
     pub description: &'static str,
     pub slash_command: Option<&'static str>,
     pub default_enabled: bool,
+    /// If true, activating `/<cmd>` in Command Mode executes `"capture"` immediately instead of
+    /// filling `/<cmd> ` for additional query arguments.
+    pub immediate_slash: bool,
     pub constructor: fn() -> Box<dyn LauncherModule>,
 }
 
@@ -265,6 +275,7 @@ mod tests {
         description: "Test lazy module",
         slash_command: Some("dm"),
         default_enabled: true,
+        immediate_slash: false,
         constructor: DummyModule::build,
     };
 

@@ -7,6 +7,7 @@ mod hotkey;
 mod icons;
 mod indexer;
 mod modules;
+mod overlay;
 mod settings;
 mod surface;
 mod win32;
@@ -24,7 +25,7 @@ fn main() -> eframe::Result<()> {
     let canvas_width = config.general.window_width.max(680.0);
     let canvas_height = (config.general.window_height + 180.0).max(620.0);
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("Darkcast")
         .with_inner_size([canvas_width, canvas_height])
         .with_decorations(false)
@@ -34,6 +35,10 @@ fn main() -> eframe::Result<()> {
         .with_resizable(false)
         .with_taskbar(false)
         .with_visible(false);
+
+    if let Some(icon) = win32::load_app_viewport_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     let options = eframe::NativeOptions {
         viewport,

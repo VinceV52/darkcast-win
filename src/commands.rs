@@ -139,11 +139,19 @@ impl CommandRouter {
             if status.enabled
                 && let Some(cmd) = status.descriptor.slash_command
             {
+                let action = if status.descriptor.immediate_slash {
+                    ModuleAction::TriggerModule {
+                        module_id: status.descriptor.id,
+                        action_id: "capture".to_string(),
+                    }
+                } else {
+                    ModuleAction::SetQuery(format!("/{cmd} "))
+                };
                 catalog.push(CommandPaletteItem {
                     slash: format!("/{cmd}"),
                     description: status.descriptor.description.to_string(),
                     badge: "Module",
-                    action: ModuleAction::SetQuery(format!("/{cmd} ")),
+                    action,
                 });
             }
         }
