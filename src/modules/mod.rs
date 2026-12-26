@@ -1,8 +1,13 @@
+pub mod audio_switcher;
+pub mod bangs;
 pub mod calc;
 pub mod clipboard;
 pub mod color_picker;
+pub mod emoji;
 pub mod ocr;
+pub mod process_killer;
 pub mod screenshot;
+pub mod snippets;
 
 use crate::config::Config;
 use crate::settings::SettingsTab;
@@ -28,7 +33,9 @@ pub struct ModuleResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleAction {
     Hide,
+    HideAndTrim,
     CopyAndHide(String),
+    CopyPasteAndHide(String),
     OpenSettingsTab(SettingsTab),
     SetQuery(String),
     TriggerModule {
@@ -48,6 +55,9 @@ pub enum ModuleAction {
 pub trait LauncherModule {
     fn on_enable(&mut self) {}
     fn on_disable(&mut self) {}
+    /// Called when the palette hides so modules with short-lived on-demand caches (like process
+    /// snapshots or audio endpoint lists) can immediately drop transient memory.
+    fn on_palette_hide(&mut self) {}
 
     fn query(&self, input: &str, is_slash_mode: bool) -> Vec<ModuleResult>;
     fn execute(&mut self, action_id: &str) -> ModuleAction;
@@ -199,6 +209,16 @@ impl ModuleRegistry {
             return ModuleAction::None;
         };
         module.execute(action_id)
+    }
+
+    /// Notifies all currently enabled modules that the palette has hidden so they can release any
+    /// transient query snapshots immediately.
+    pub fn notify_palette_hide(&mut self) {
+        for entry in &mut self.entries {
+            if let Some(module) = entry.instance.as_mut() {
+                module.on_palette_hide();
+            }
+        }
     }
 }
 

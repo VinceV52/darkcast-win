@@ -33,6 +33,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, GCLP_HBRBACKGROUND,
@@ -551,6 +555,40 @@ pub fn trim_working_set() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
+}
+
+/// Simulates `Ctrl + V` via Win32 `SendInput` after a short delay (e.g. 60ms) so Windows has time
+/// to restore foreground focus to the previously active application after Darkcast hides.
+pub fn simulate_paste_after_delay(delay_ms: u64) {
+    let _ = std::thread::Builder::new()
+        .name("darkcast-auto-paste".to_string())
+        .spawn(move || {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            let make_key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let vk_v = VIRTUAL_KEY(u16::from(b'V'));
+            let inputs = [
+                make_key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+                make_key(vk_v, KEYBD_EVENT_FLAGS(0)),
+                make_key(vk_v, KEYEVENTF_KEYUP),
+                make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+            ];
+            unsafe {
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            }
+        });
 }
 
 /// Returns a local timestamp string formatted as `YYYY-MM-DD_HH-MM-SS` using Win32 `GetLocalTime`.

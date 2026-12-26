@@ -21,6 +21,9 @@ pub struct Config {
     pub screenshot: ScreenshotConfig,
     pub color_picker: ColorPickerConfig,
     pub ocr: OcrConfig,
+    pub emoji: EmojiConfig,
+    pub bangs: BangsConfig,
+    pub snippets: Vec<SnippetEntry>,
     pub aliases: Vec<AliasEntry>,
     pub hidden_apps: Vec<String>,
     pub custom_scan_dirs: Vec<String>,
@@ -201,6 +204,68 @@ impl Default for OcrConfig {
             hotkey: "Alt+Shift+O".to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmojiConfig {
+    pub hotkey: String,
+    pub auto_paste: bool,
+}
+
+impl Default for EmojiConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: "Alt+Shift+E".to_string(),
+            auto_paste: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BangsConfig {
+    /// Mapping of bang trigger (without leading `!`, e.g. `"yt"`) to URL template containing `{query}`.
+    #[serde(flatten)]
+    pub entries: BTreeMap<String, String>,
+}
+
+impl Default for BangsConfig {
+    fn default() -> Self {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "g".to_string(),
+            "https://www.google.com/search?q={query}".to_string(),
+        );
+        entries.insert(
+            "yt".to_string(),
+            "https://www.youtube.com/results?search_query={query}".to_string(),
+        );
+        entries.insert(
+            "gh".to_string(),
+            "https://github.com/search?q={query}".to_string(),
+        );
+        entries.insert(
+            "w".to_string(),
+            "https://en.wikipedia.org/w/index.php?search={query}".to_string(),
+        );
+        entries.insert(
+            "ddg".to_string(),
+            "https://duckduckgo.com/?q={query}".to_string(),
+        );
+        entries.insert(
+            "r".to_string(),
+            "https://www.reddit.com/search/?q={query}".to_string(),
+        );
+        Self { entries }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetEntry {
+    pub name: String,
+    pub keyword: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +697,11 @@ impl Config {
         }
         self.aliases
             .retain(|a| !a.keyword.trim().is_empty() && !a.target.trim().is_empty());
+        self.snippets
+            .retain(|s| !s.name.trim().is_empty() && !s.content.is_empty());
+        self.bangs
+            .entries
+            .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
         self.hidden_apps.retain(|h| !h.trim().is_empty());
         self.custom_scan_dirs.retain(|d| !d.trim().is_empty());
     }

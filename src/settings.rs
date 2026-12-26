@@ -1,7 +1,9 @@
 use eframe::egui;
 
 use crate::app::PaletteTheme;
-use crate::config::{AliasEntry, ColorFormat, Config, HotkeySpec, ScreenshotFormat};
+use crate::config::{
+    AliasEntry, ColorFormat, Config, HotkeySpec, ScreenshotFormat, SnippetEntry,
+};
 use crate::modules::ModuleStatus;
 use crate::win32;
 
@@ -33,6 +35,7 @@ pub enum RecordingTarget {
     Screenshot,
     ColorPicker,
     Ocr,
+    Emoji,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +49,10 @@ pub struct SettingsActions {
     pub color_picker_config_changed: bool,
     pub color_picker_hotkey_changed: Option<String>,
     pub ocr_hotkey_changed: Option<String>,
+    pub emoji_config_changed: bool,
+    pub emoji_hotkey_changed: Option<String>,
+    pub bangs_config_changed: bool,
+    pub snippets_config_changed: bool,
     pub module_toggled: Option<(&'static str, bool)>,
     pub close_settings: bool,
 }
@@ -61,6 +68,13 @@ pub struct SettingsState {
     pub alias_status: Option<String>,
     pub draft_scan_dir: String,
     pub scan_dir_error: Option<String>,
+    pub draft_bang_trigger: String,
+    pub draft_bang_url: String,
+    pub bang_error: Option<String>,
+    pub draft_snip_name: String,
+    pub draft_snip_keyword: String,
+    pub draft_snip_content: String,
+    pub snippet_error: Option<String>,
     pub recording: Option<RecordingTarget>,
     pub hotkey_error: Option<String>,
     pub hotkey_status: Option<String>,
@@ -70,6 +84,8 @@ pub struct SettingsState {
     pub color_picker_hotkey_status: Option<String>,
     pub ocr_hotkey_error: Option<String>,
     pub ocr_hotkey_status: Option<String>,
+    pub emoji_hotkey_error: Option<String>,
+    pub emoji_hotkey_status: Option<String>,
     pub startup_error: Option<String>,
 }
 
@@ -86,6 +102,13 @@ impl Default for SettingsState {
             alias_status: None,
             draft_scan_dir: String::new(),
             scan_dir_error: None,
+            draft_bang_trigger: String::new(),
+            draft_bang_url: String::new(),
+            bang_error: None,
+            draft_snip_name: String::new(),
+            draft_snip_keyword: String::new(),
+            draft_snip_content: String::new(),
+            snippet_error: None,
             recording: None,
             hotkey_error: None,
             hotkey_status: None,
@@ -95,6 +118,8 @@ impl Default for SettingsState {
             color_picker_hotkey_status: None,
             ocr_hotkey_error: None,
             ocr_hotkey_status: None,
+            emoji_hotkey_error: None,
+            emoji_hotkey_status: None,
             startup_error: None,
         }
     }
@@ -106,6 +131,8 @@ impl SettingsState {
         self.alias_error = None;
         self.alias_status = None;
         self.scan_dir_error = None;
+        self.bang_error = None;
+        self.snippet_error = None;
         self.hotkey_error = None;
         self.hotkey_status = None;
         self.screenshot_hotkey_error = None;
@@ -114,6 +141,8 @@ impl SettingsState {
         self.color_picker_hotkey_status = None;
         self.ocr_hotkey_error = None;
         self.ocr_hotkey_status = None;
+        self.emoji_hotkey_error = None;
+        self.emoji_hotkey_status = None;
         self.startup_error = None;
         self.focus_alias_keyword = false;
     }
@@ -285,6 +314,10 @@ impl SettingsState {
                     self.ocr_hotkey_error = None;
                     self.ocr_hotkey_status = None;
                 }
+                RecordingTarget::Emoji => {
+                    self.emoji_hotkey_error = None;
+                    self.emoji_hotkey_status = None;
+                }
                 RecordingTarget::ToggleLauncher | RecordingTarget::ClipboardHistory => {
                     self.hotkey_error = None;
                     self.hotkey_status = None;
@@ -313,6 +346,10 @@ impl SettingsState {
                     self.ocr_hotkey_error = None;
                     actions.ocr_hotkey_changed = Some(combo);
                 }
+                RecordingTarget::Emoji => {
+                    self.emoji_hotkey_error = None;
+                    actions.emoji_hotkey_changed = Some(combo);
+                }
             }
         } else if missing_modifier {
             let msg = "Hold Alt, Ctrl, or Shift together with a key (Esc to cancel).".to_string();
@@ -320,6 +357,7 @@ impl SettingsState {
                 RecordingTarget::Screenshot => self.screenshot_hotkey_error = Some(msg),
                 RecordingTarget::ColorPicker => self.color_picker_hotkey_error = Some(msg),
                 RecordingTarget::Ocr => self.ocr_hotkey_error = Some(msg),
+                RecordingTarget::Emoji => self.emoji_hotkey_error = Some(msg),
                 RecordingTarget::ToggleLauncher | RecordingTarget::ClipboardHistory => {
                     self.hotkey_error = Some(msg);
                 }
@@ -1048,7 +1086,7 @@ impl SettingsState {
                         });
                     });
 
-                    // Inline configuration sub-panels for enabled ShareX-replacement modules.
+                    // Inline configuration sub-panels for enabled pluggable modules.
                     if status.enabled {
                         match desc.id {
                             "screenshot" => self.render_screenshot_subpanel(ui, config, actions),
@@ -1056,6 +1094,9 @@ impl SettingsState {
                                 self.render_color_picker_subpanel(ui, config, actions);
                             }
                             "ocr" => self.render_ocr_subpanel(ui, config, actions),
+                            "emoji" => self.render_emoji_subpanel(ui, config, actions),
+                            "bangs" => self.render_bangs_subpanel(ui, config, actions),
+                            "snippets" => self.render_snippets_subpanel(ui, config, actions),
                             _ => {}
                         }
                     }
@@ -1321,6 +1362,348 @@ impl SettingsState {
         if clear_ocr {
             self.ocr_hotkey_error = None;
             actions.ocr_hotkey_changed = Some(String::new());
+        }
+    }
+
+    fn render_emoji_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        // 1. Auto-paste on Enter toggle
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Auto-paste on Enter")
+                    .size(12.0)
+                    .color(PaletteTheme::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if render_toggle_switch(ui, &mut config.emoji.auto_paste).clicked() {
+                    actions.emoji_config_changed = true;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Emoji Shortcut
+        let mut clear_emoji = false;
+        let mut toggle_rec_emoji = false;
+        render_inline_module_hotkey_row(
+            ui,
+            "Emoji Shortcut",
+            &config.emoji.hotkey,
+            self.recording == Some(RecordingTarget::Emoji),
+            &self.emoji_hotkey_error,
+            &self.emoji_hotkey_status,
+            &mut toggle_rec_emoji,
+            &mut clear_emoji,
+        );
+        if toggle_rec_emoji {
+            self.recording = if self.recording == Some(RecordingTarget::Emoji) {
+                None
+            } else {
+                Some(RecordingTarget::Emoji)
+            };
+            self.emoji_hotkey_error = None;
+            self.emoji_hotkey_status = None;
+        }
+        if clear_emoji {
+            self.emoji_hotkey_error = None;
+            actions.emoji_hotkey_changed = Some(String::new());
+        }
+    }
+
+    fn render_bangs_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        // Add custom bang form
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let trig_resp = ui.add_sized(
+                [76.0, 26.0],
+                egui::TextEdit::singleline(&mut self.draft_bang_trigger)
+                    .font(egui::FontId::monospace(12.0))
+                    .hint_text("!crates"),
+            );
+            ui.add_space(6.0);
+            let url_w = (ui.available_width() - 62.0).max(120.0);
+            let url_resp = ui.add_sized(
+                [url_w, 26.0],
+                egui::TextEdit::singleline(&mut self.draft_bang_url)
+                    .font(egui::FontId::proportional(11.5))
+                    .hint_text("https://crates.io/search?q={query}"),
+            );
+            if (trig_resp.lost_focus() || url_resp.lost_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                submit = true;
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_sized(
+                    [52.0, 26.0],
+                    egui::Button::new(
+                        egui::RichText::new("Add")
+                            .size(11.5)
+                            .color(PaletteTheme::TEXT_PRIMARY),
+                    )
+                    .fill(egui::Color32::from_rgba_unmultiplied_const(200, 16, 46, 56))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied_const(230, 48, 72, 110),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                submit = true;
+            }
+        });
+
+        if submit {
+            let trig = self
+                .draft_bang_trigger
+                .trim()
+                .trim_start_matches('!')
+                .to_ascii_lowercase();
+            let url = self.draft_bang_url.trim().to_string();
+            if trig.is_empty() || trig.contains(char::is_whitespace) {
+                self.bang_error = Some("Enter a short trigger without spaces (e.g. !crates).".to_string());
+            } else if !url.starts_with("http://") && !url.starts_with("https://") {
+                self.bang_error = Some("URL template must start with http:// or https://".to_string());
+            } else {
+                config.bangs.entries.insert(trig, url);
+                self.draft_bang_trigger.clear();
+                self.draft_bang_url.clear();
+                self.bang_error = None;
+                actions.bangs_config_changed = true;
+            }
+        }
+
+        if let Some(err) = &self.bang_error {
+            ui.add_space(4.0);
+            render_error_banner(ui, err);
+        }
+
+        ui.add_space(6.0);
+
+        let mut remove_key: Option<String> = None;
+        for (trig, url) in &config.bangs.entries {
+            ui.horizontal(|ui| {
+                egui::Frame::NONE
+                    .fill(PaletteTheme::CONTROL_SURFACE)
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("!{trig}"))
+                                .size(11.5)
+                                .monospace()
+                                .color(PaletteTheme::TEXT_PRIMARY),
+                        );
+                    });
+                ui.add_space(6.0);
+                let display_url: String = if url.chars().count() > 46 {
+                    format!("{}…", url.chars().take(46).collect::<String>())
+                } else {
+                    url.clone()
+                };
+                ui.label(
+                    egui::RichText::new(display_url)
+                        .size(11.0)
+                        .color(PaletteTheme::TEXT_TERTIARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Remove")
+                                    .size(11.0)
+                                    .color(PaletteTheme::TEXT_TERTIARY),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        remove_key = Some(trig.clone());
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        }
+
+        if let Some(key) = remove_key {
+            config.bangs.entries.remove(&key);
+            actions.bangs_config_changed = true;
+        }
+    }
+
+    fn render_snippets_subpanel(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        actions: &mut SettingsActions,
+    ) {
+        ui.add_space(10.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            egui::Stroke::new(1.0, PaletteTheme::SEPARATOR),
+        );
+        ui.add_space(8.0);
+
+        // Name + Keyword row
+        ui.horizontal(|ui| {
+            let half_w = ((ui.available_width() - 8.0) * 0.58).max(100.0);
+            let kw_w = (ui.available_width() - half_w - 8.0).max(70.0);
+            ui.add_sized(
+                [half_w, 26.0],
+                egui::TextEdit::singleline(&mut self.draft_snip_name)
+                    .font(egui::FontId::proportional(12.0))
+                    .hint_text("Snippet name (e.g. Deploy Command)"),
+            );
+            ui.add_space(6.0);
+            ui.add_sized(
+                [kw_w, 26.0],
+                egui::TextEdit::singleline(&mut self.draft_snip_keyword)
+                    .font(egui::FontId::monospace(12.0))
+                    .hint_text("Keyword (optional)"),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        // Multi-line content input
+        let full_w = ui.available_width().max(160.0);
+        ui.add_sized(
+            [full_w, 56.0],
+            egui::TextEdit::multiline(&mut self.draft_snip_content)
+                .desired_rows(3)
+                .font(egui::FontId::monospace(11.5))
+                .hint_text("Reusable text block, template, or command..."),
+        );
+
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            if let Some(err) = &self.snippet_error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .size(11.0)
+                        .color(PaletteTheme::ACCENT),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Add Snippet")
+                                .size(11.5)
+                                .color(PaletteTheme::TEXT_PRIMARY),
+                        )
+                        .fill(egui::Color32::from_rgba_unmultiplied_const(200, 16, 46, 56))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied_const(230, 48, 72, 110),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    let name = self.draft_snip_name.trim().to_string();
+                    let keyword = self.draft_snip_keyword.trim().to_string();
+                    let content = self.draft_snip_content.clone();
+                    if name.is_empty() {
+                        self.snippet_error = Some("Snippet name cannot be empty.".to_string());
+                    } else if content.trim().is_empty() {
+                        self.snippet_error = Some("Snippet content cannot be empty.".to_string());
+                    } else {
+                        config.snippets.push(SnippetEntry {
+                            name,
+                            keyword,
+                            content,
+                        });
+                        self.draft_snip_name.clear();
+                        self.draft_snip_keyword.clear();
+                        self.draft_snip_content.clear();
+                        self.snippet_error = None;
+                        actions.snippets_config_changed = true;
+                    }
+                }
+            });
+        });
+
+        if !config.snippets.is_empty() {
+            ui.add_space(6.0);
+            let mut remove_idx: Option<usize> = None;
+            for (idx, snip) in config.snippets.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&snip.name)
+                            .size(12.0)
+                            .strong()
+                            .color(PaletteTheme::TEXT_PRIMARY),
+                    );
+                    if !snip.keyword.trim().is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(PaletteTheme::CONTROL_SURFACE)
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(snip.keyword.trim())
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(PaletteTheme::TEXT_SECONDARY),
+                                );
+                            });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Delete")
+                                        .size(11.0)
+                                        .color(PaletteTheme::TEXT_TERTIARY),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+            }
+            if let Some(idx) = remove_idx {
+                config.snippets.remove(idx);
+                actions.snippets_config_changed = true;
+            }
         }
     }
 }

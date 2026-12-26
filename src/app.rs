@@ -9,11 +9,16 @@ use crate::config::{AliasEntry, Config};
 use crate::hotkey::{AppEvent, HotkeyTrayHost};
 use crate::icons::IconCache;
 use crate::indexer::{AppEntry, AppMatcher, EntryKind, spawn_indexer};
+use crate::modules::audio_switcher::AudioSwitcherModule;
+use crate::modules::bangs::BangsModule;
 use crate::modules::calc::CalculatorModule;
 use crate::modules::clipboard::ClipboardModule;
 use crate::modules::color_picker::ColorPickerModule;
+use crate::modules::emoji::EmojiModule;
 use crate::modules::ocr::OcrModule;
+use crate::modules::process_killer::ProcessKillerModule;
 use crate::modules::screenshot::ScreenshotModule;
+use crate::modules::snippets::SnippetsModule;
 use crate::modules::{ModuleAction, ModuleRegistry, ModuleResult, ModuleResultKind};
 use crate::settings::{SettingsActions, SettingsState, SettingsTab};
 use crate::surface::{SurfaceTextures, paint_blood_drop};
@@ -206,6 +211,7 @@ pub struct DarkcastApp {
     pending_hide_frames: u8,
     frames_until_uncloak: u8,
     pending_working_set_trim: bool,
+    pending_auto_paste: bool,
     should_exit: bool,
     request_search_focus: bool,
     move_search_cursor_end: bool,
@@ -226,7 +232,7 @@ impl DarkcastApp {
         config.general.start_at_login = win32::is_start_at_login_enabled();
 
         let (event_tx, event_rx) = mpsc::channel();
-        let hotkey_host = HotkeyTrayHost::start(&config, event_tx, cc.egui_ctx.clone());
+        let hotkey_host = HotkeyTrayHost::start(&config, event_tx.clone(), cc.egui_ctx.clone());
 
         let (index_tx, index_rx) = mpsc::channel();
         spawn_indexer(
@@ -247,6 +253,13 @@ impl DarkcastApp {
         crate::modules::screenshot::configure_host(config.screenshot.clone());
         crate::modules::color_picker::configure_host(config.color_picker.clone());
         crate::modules::ocr::configure_host(config.ocr.clone());
+        crate::modules::emoji::configure_host(
+            config.emoji.clone(),
+            cc.egui_ctx.clone(),
+            event_tx,
+        );
+        crate::modules::bangs::configure_host(config.bangs.clone());
+        crate::modules::snippets::configure_host(config.snippets.clone());
 
         // Register all pluggable module descriptors; disabled modules stay `None` (zero RAM).
         let mut modules = ModuleRegistry::new();
@@ -255,6 +268,11 @@ impl DarkcastApp {
         modules.register(ScreenshotModule::DESCRIPTOR, &config);
         modules.register(ColorPickerModule::DESCRIPTOR, &config);
         modules.register(OcrModule::DESCRIPTOR, &config);
+        modules.register(EmojiModule::DESCRIPTOR, &config);
+        modules.register(BangsModule::DESCRIPTOR, &config);
+        modules.register(SnippetsModule::DESCRIPTOR, &config);
+        modules.register(ProcessKillerModule::DESCRIPTOR, &config);
+        modules.register(AudioSwitcherModule::DESCRIPTOR, &config);
 
         Self {
             config,
@@ -279,6 +297,7 @@ impl DarkcastApp {
             pending_hide_frames: 0,
             frames_until_uncloak: 0,
             pending_working_set_trim: false,
+            pending_auto_paste: false,
             should_exit: false,
             request_search_focus: false,
             move_search_cursor_end: false,
@@ -429,7 +448,15 @@ impl DarkcastApp {
                     let empty_message = if command.eq_ignore_ascii_case("/cb") {
                         "No matching clipboard entries".to_string()
                     } else if command.eq_ignore_ascii_case("/calc") {
-                        "Type a math expression (e.g. /calc 145 * 1.08)".to_string()
+                        "Type a math expression or conversion (e.g. /calc 75f to c)".to_string()
+                    } else if command.eq_ignore_ascii_case("/emoji") {
+                        "No matching emojis".to_string()
+                    } else if command.eq_ignore_ascii_case("/snip") {
+                        "No saved snippets — add some in Settings → Modules".to_string()
+                    } else if command.eq_ignore_ascii_case("/kill") {
+                        "No matching user processes".to_string()
+                    } else if command.eq_ignore_ascii_case("/audio") {
+                        "No active playback audio devices found".to_string()
                     } else {
                         format!("No results for {command}")
                     };
@@ -608,6 +635,13 @@ impl DarkcastApp {
             win32::hide_window(hwnd);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.modules.notify_palette_hide();
+
+        // Simulate Ctrl+V strictly after hide_window returns foreground focus to the previous app.
+        if self.pending_auto_paste {
+            self.pending_auto_paste = false;
+            win32::simulate_paste_after_delay(60);
+        }
 
         // Only trim working-set pages after the window is hidden, never during wake.
         if self.pending_working_set_trim {
@@ -628,8 +662,17 @@ impl DarkcastApp {
         match action {
             ModuleAction::None => {}
             ModuleAction::Hide => self.hide_palette(ctx),
+            ModuleAction::HideAndTrim => {
+                self.pending_working_set_trim = true;
+                self.hide_palette(ctx);
+            }
             ModuleAction::CopyAndHide(text) => {
                 let _ = win32::set_clipboard_text(&text);
+                self.hide_palette(ctx);
+            }
+            ModuleAction::CopyPasteAndHide(text) => {
+                let _ = win32::set_clipboard_text(&text);
+                self.pending_auto_paste = true;
                 self.hide_palette(ctx);
             }
             ModuleAction::OpenSettingsTab(tab) => {
@@ -757,6 +800,16 @@ impl DarkcastApp {
                     self.settings_state.ocr_hotkey_error = None;
                     self.settings_state.ocr_hotkey_status = None;
                 }
+                "emoji" => {
+                    self.settings_state.emoji_hotkey_error = None;
+                    self.settings_state.emoji_hotkey_status = None;
+                }
+                "bangs" => {
+                    crate::modules::bangs::configure_host(self.config.bangs.clone());
+                }
+                "snippets" => {
+                    crate::modules::snippets::configure_host(self.config.snippets.clone());
+                }
                 _ => {}
             }
             self.modules.set_enabled(module_id, enabled);
@@ -849,6 +902,43 @@ impl DarkcastApp {
             }
         }
 
+        if actions.emoji_config_changed {
+            let _ = crate::modules::emoji::update_live_config(self.config.emoji.clone(), false);
+            should_save = true;
+        }
+
+        if let Some(new_emoji_hotkey) = actions.emoji_hotkey_changed {
+            let mut candidate = self.config.emoji.clone();
+            candidate.hotkey = new_emoji_hotkey.clone();
+            match crate::modules::emoji::update_live_config(candidate, true) {
+                Ok(()) => {
+                    self.config.emoji.hotkey = new_emoji_hotkey;
+                    self.settings_state.emoji_hotkey_error = None;
+                    self.settings_state.emoji_hotkey_status =
+                        Some("Emoji shortcut saved and active.".to_string());
+                    should_save = true;
+                }
+                Err(err) => {
+                    let _ = crate::modules::emoji::update_live_config(
+                        self.config.emoji.clone(),
+                        false,
+                    );
+                    self.settings_state.emoji_hotkey_status = None;
+                    self.settings_state.emoji_hotkey_error = Some(err);
+                }
+            }
+        }
+
+        if actions.bangs_config_changed {
+            crate::modules::bangs::configure_host(self.config.bangs.clone());
+            should_save = true;
+        }
+
+        if actions.snippets_config_changed {
+            crate::modules::snippets::configure_host(self.config.snippets.clone());
+            should_save = true;
+        }
+
         if let Some((new_primary, new_clipboard)) = actions.hotkeys_changed {
             match self.hotkey_host.update_hotkeys(
                 &new_primary,
@@ -908,6 +998,18 @@ impl DarkcastApp {
                             self.hide_palette(ctx);
                         } else {
                             self.show_palette(ctx, Some("/cb ".to_string()), false);
+                        }
+                    }
+                }
+                AppEvent::OpenEmoji => {
+                    if self.modules.is_enabled("emoji") {
+                        let already_emoji = self.visible
+                            && self.pending_hide_frames == 0
+                            && self.query.starts_with("/emoji ");
+                        if already_emoji {
+                            self.hide_palette(ctx);
+                        } else {
+                            self.show_palette(ctx, Some("/emoji ".to_string()), false);
                         }
                     }
                 }
@@ -1027,6 +1129,14 @@ impl DarkcastApp {
                     Some("Copy Result")
                 }
                 Some(r) if r.module_id == "clipboard" => Some("Copy Entry"),
+                Some(r) if r.module_id == "emoji" => Some(if self.config.emoji.auto_paste {
+                    "Paste Emoji"
+                } else {
+                    "Copy Emoji"
+                }),
+                Some(r) if r.module_id == "snippets" => Some("Copy Snippet"),
+                Some(r) if r.module_id == "process_killer" => Some("Terminate Process"),
+                Some(r) if r.module_id == "audio_switcher" => Some("Switch Output"),
                 Some(_) => Some("Run"),
                 None => None,
             },
@@ -1036,6 +1146,7 @@ impl DarkcastApp {
                 {
                     Some("Copy Result")
                 }
+                Some(LauncherItem::Module(r)) if r.module_id == "bangs" => Some("Open Search"),
                 Some(LauncherItem::Module(_)) => Some("Run"),
                 Some(LauncherItem::Alias(_)) => Some("Open Alias"),
                 Some(LauncherItem::BuiltinSettings) => Some("Open Settings"),

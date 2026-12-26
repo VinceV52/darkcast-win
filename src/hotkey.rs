@@ -47,6 +47,7 @@ pub enum AppEvent {
     TogglePalette,
     ShowPalette,
     OpenClipboard,
+    OpenEmoji,
     OpenSettings,
     ReindexApps,
     OpenConfig,
