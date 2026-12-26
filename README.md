@@ -4,6 +4,8 @@ An ultra-lightweight, native Windows command palette and productivity launcher b
 
 Designed for speed, zero Electron bloat, and a strict **under-50 MB RAM** footprint (typically ~16–43 MB idle) with an **always-off-by-default** modular architecture—disabled modules are never instantiated, register zero hotkeys, and consume **0 MB of RAM**.
 
+Before you ask, yes this was made with AI assistance to accelerate coding. It is open source so fork it, audit it, do what you want it with it, I just had a specific need and was tired of Raycast, PowerToys Run and Command Palette for being bloated, sluggish and/or paid apps.
+
 <!-- Add your screenshot or GIF here -->
 <!-- ![Darkcast Screenshot](assets/screenshot.png) -->
 
