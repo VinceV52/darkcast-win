@@ -71,6 +71,4 @@ Inspired by the minimalist UX and anti-bloat philosophy of macOS's [Tinycast](ht
 UX and anti-bloat philosophy inspired by macOS's [Tinycast](https://tinycast.dev).
 
 ## License
-
-`tinycast-win` is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See [LICENSE](LICENSE) for the full license text.
 Darkcast is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See [LICENSE](LICENSE) for the full license text.
