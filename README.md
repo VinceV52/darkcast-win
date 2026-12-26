@@ -1,61 +1,64 @@
-# Darkcast 
+# Darkcast
 
-An ultra-lightweight, native Windows command palette launcher written in Rust. Designed for instant keyboard-driven launching with **~45 MB idle RAM**, **0% idle CPU**, **<50 ms wake time**, and **zero Electron, WebView, telemetry, or AI bloat**.
+An ultra-lightweight, native Windows command palette and productivity launcher built in Rust (`eframe`/`egui` + Win32/WinRT).
 
-Before you ask, yes this was made with AI assistance to accelerate coding. It is open source so fork it, audit it, do what you want it with it, I just had a specific need and was tired of Raycast, PowerToys Run and Command Palette for being bloated, sluggish and/or paid apps.
+Designed for speed, zero Electron bloat, and a strict **under-50 MB RAM** footprint (typically ~16–43 MB idle) with an **always-off-by-default** modular architecture—disabled modules are never instantiated, register zero hotkeys, and consume **0 MB of RAM**.
 
-## Preview
+<!-- Add your screenshot or GIF here -->
+<!-- ![Darkcast Screenshot](assets/screenshot.png) -->
 
-<!-- Replace with a screenshot or short demo GIF -->
-> _Screenshot / GIF preview coming soon._
+---
 
-## Key Features
+## Core Features
 
-- **Neo-Glass UI & Water-Drop Entrance:** Borderless smoked-obsidian rounded stadium search pill with subtle crimson accents and a fluid two-phase top-of-screen water-drop entrance animation. Opens compact (search bar only) and smoothly expands results downward only when you type.
-- **Arrow-Free App & Game Indexing:** Asynchronously indexes Start Menu applications (`.lnk`), game launcher shortcuts (`.url` for Steam, Epic, Ubisoft, Battle.net, GOG, itch.io, etc.), custom portable scan folders (depth-2 `.exe` walking), and opt-in `PATH` executables—automatically filtering uninstallers and system service clutter and rendering crisp, shortcut-arrow-free Windows icons.
-- **Custom Aliases & Quick Context Actions:** Create aliases for URLs, local folders, files, or apps (`keyword` → target) with real target logos. Right-click any search result to **Add Alias...** or **Hide from Search**.
-- **Zero-RAM-When-Disabled Pluggable Modules:** Modules are registered via static descriptors and lazily constructed only when enabled. Disabling a module in Settings immediately runs `on_disable()`, drops the module instance (shutting down background threads/Win32 hooks/SQLite handles), saves `config.toml`, and trims the process working set via `SetProcessWorkingSetSize`.
-- **Inline Calculator (`/calc`):** Offline math, percentage, base, and unit evaluation powered by `fend-core` (timeout-guarded). Works passively in the search bar (e.g., `145 * 1.08`, `10 km to miles`) or explicitly via `/calc <expr>`; press `Enter` to copy and hide.
-- **Clipboard History (`/cb`):** Passive Win32 `AddClipboardFormatListener` background watcher (zero polling) with optional local SQLite persistence (`%APPDATA%\Darkcast\clipboard.db`). Searchable via `/cb`, `cb `, or a dedicated global hotkey (`Alt + Shift + V`).
-- **`/commands` Router & `Tab` Autocomplete:** Type `/` to enter Command Mode (`/settings`, `/modules`, `/aliases`, `/hotkeys`, `/reload`, `/quit`, plus enabled module slash commands). Disabled modules never appear in Command Mode. Press `Tab` to autocomplete the highlighted command and `Enter` to run it.
-- **In-Palette Settings (`Ctrl + ,`):** Configure **Start at Login** (clean `HKCU\...\Run\Darkcast` key, zero UAC), subtitle density, custom scan folders, hidden apps, aliases, live Win32 global hotkey recording, and module toggles directly inside the palette—auto-saved to `%APPDATA%\Darkcast\config.toml`.
+- **Native & Lightweight:** Single self-contained Rust binary with aggressive working-set trimming (`SetProcessWorkingSetSize`) and `DWMWA_CLOAK` wake handling for zero screen flash.
+- **Neo-Glass UI:** Clean dark obsidian-and-crimson aesthetic with a smooth entrance animation and in-palette Settings (`Ctrl + ,`).
+- **Smart App & Game Indexing:** Indexes Start Menu `.lnk` apps (with arrow-free resolved icons), Steam/Epic `.url` game shortcuts, and custom portable/extract-and-run game folders.
+- **Aliases:** Create instant shortcuts for apps, folders, or URLs—automatically pulling the target app's real icon.
+- **`/commands` Router:** Press `/` for Tab-completable system commands (`/settings`, `/modules`, `/reload`, `/quit`) and active module commands.
 
-## Keyboard Shortcuts & Commands
+---
 
-| Input / Shortcut | Action |
-| --- | --- |
-| `Alt + Space` | Toggle Darkcast palette (configurable) |
-| `Alt + Shift + V` | Open Clipboard History directly when enabled (configurable) |
-| `Ctrl + ,` | Open in-palette Settings |
-| `Up` / `Down` or `Ctrl + P` / `Ctrl + N` | Navigate results |
-| `Tab` (in `/` Command Mode) | Autocomplete the highlighted command |
-| `Enter` | Run command, launch app/alias, copy calculation, or restore clipboard item |
-| `Right-Click` on an app row | Add Alias or Hide from Search |
-| `Esc` | Exit Settings or hide palette to system tray |
-| `/` | Open Command Mode (`/settings`, `/modules`, `/aliases`, `/hotkeys`, `/reload`, `/quit`, `/calc`, `/cb`) |
+## Modular Utilities (Zero RAM When Disabled)
+
+Every module below can be toggled on or off in **Settings → Modules**. Toggling a module off immediately unregisters its hotkeys, shuts down any listeners, and drops it from memory.
+
+### Productivity & Clipboard
+- **Inline Calculator & Smart Converter:** Passive math evaluation plus offline unit conversions (`75f to c`, `2.5gb to mb`, `6ft to cm`) and timezone math (`3pm est to cst`).
+- **Clipboard History (`/cb`):** Lightweight local clipboard manager with instant search and paste.
+- **Emoji Picker (`/emoji`, `Alt + Shift + E`):** Offline fuzzy-search emoji picker using native Windows Segoe UI Emoji rendering with optional auto-paste on `Enter`.
+- **Web Search Bangs (`!g`, `!yt`, `!gh`, `!w`, `!ddg`, `!r`):** Direct browser search shortcuts with customizable triggers in `config.toml`.
+- **Text Snippets (`/snip`):** Store, fuzzy-search, and copy reusable text blocks, templates, and commands.
+
+### Screen Capture Suite (ShareX-Lite)
+- **Region Screenshot (`/ss`, `Alt + Shift + S`):** Freeze-frame selection overlay with customizable save folder, hotkey, and PNG/JPG/WebP output—saves to disk and copies to clipboard.
+- **Color Picker (`/color`, `Alt + Shift + C`):** Magnifying pixel loupe with one-click Hex, RGB, or HSL clipboard copy.
+- **Native Windows OCR (`/ocr`, `Alt + Shift + O`):** Offline screen-region text extraction powered by Windows' built-in WinRT `OcrEngine` (zero bundled models).
+
+### Native Win32 System Control
+- **Instant Process Killer (`/kill`):** On-demand running process list sorted by RAM usage with one-keystroke termination and a built-in critical Windows process safety filter.
+- **Audio Device Switcher (`/audio`):** Switch default Windows playback endpoints directly from the palette via Windows Core Audio.
+
+---
+
+## Installation
+
+Download the latest release from the [**Releases**](https://github.com/VinceV52/darkcast-win/releases) page:
+
+1. **Per-User Installer (Recommended):** Run `Darkcast-Setup-v1.3.0.exe` to install cleanly to `%LOCALAPPDATA%\Programs\Darkcast` with no Admin/UAC prompt, optional Windows startup, and clean uninstallation via Windows Installed Apps.
+2. **Portable Executable:** Download `Darkcast.exe` and run it from anywhere—no installation required. Configuration is stored automatically in `%APPDATA%\Darkcast\config.toml`.
+
+---
 
 ## Building from Source
 
-Requires Windows 10/11 and Rust (`1.85+`, Edition 2024) with the MSVC toolchain:
+### Prerequisites
+- Windows 10/11
+- [Rust toolchain](https://rustup.rs/) (MSVC target)
+- *(Optional)* [Inno Setup 6](https://jrsoftware.org/isinfo.php) if building the installer
 
+### Compile the Binary
 ```powershell
-git clone https://github.com/YOUR_USERNAME/darkcast.git
-cd darkcast
+git clone [https://github.com/VinceV52/darkcast-win.git](https://github.com/VinceV52/darkcast-win.git)
+cd darkcast-win
 cargo build --release
-```
-
-The standalone release binary is written to:
-
-```text
-target\release\Darkcast.exe
-```
-
-On first launch, Darkcast starts silently in the Windows system tray and stores its configuration at `%APPDATA%\Darkcast\config.toml` (automatically migrating any legacy `config.toml` and `HKCU\...\Run` entry if upgrading from v1.0.0).
-
-## Credits & Inspiration
-
-UX and anti-bloat philosophy inspired by macOS's [Tinycast](https://tinycast.dev).
-
-## License
-
-Darkcast is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See [LICENSE](LICENSE) for the full license text.
