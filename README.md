@@ -64,7 +64,7 @@ Download the latest release from the [**Releases**](https://github.com/VinceV52/
 git clone [https://github.com/VinceV52/darkcast-win.git](https://github.com/VinceV52/darkcast-win.git)
 cd darkcast-win
 cargo build --release
-
+```
 ## Credits & Inspiration
 
 Inspired by the minimalist UX and anti-bloat philosophy of macOS's [Tinycast](https://tinycast.dev).
