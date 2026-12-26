@@ -64,3 +64,13 @@ Download the latest release from the [**Releases**](https://github.com/VinceV52/
 git clone [https://github.com/VinceV52/darkcast-win.git](https://github.com/VinceV52/darkcast-win.git)
 cd darkcast-win
 cargo build --release
+
+## Credits & Inspiration
+
+Inspired by the minimalist UX and anti-bloat philosophy of macOS's [Tinycast](https://tinycast.dev).
+UX and anti-bloat philosophy inspired by macOS's [Tinycast](https://tinycast.dev).
+
+## License
+
+`tinycast-win` is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See [LICENSE](LICENSE) for the full license text.
+Darkcast is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. See [LICENSE](LICENSE) for the full license text.
