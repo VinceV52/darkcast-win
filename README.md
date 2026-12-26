@@ -1,6 +1,8 @@
-# Darkcast
+# Darkcast 
 
 An ultra-lightweight, native Windows command palette launcher written in Rust. Designed for instant keyboard-driven launching with **~45 MB idle RAM**, **0% idle CPU**, **<50 ms wake time**, and **zero Electron, WebView, telemetry, or AI bloat**.
+
+Before you ask, yes this was made with AI assistance to accelerate coding. It is open source so fork it, audit it, do what you want it with it, I just had a specific need and was tired of Raycast, PowerToys Run and Command Palette for being bloated, sluggish and/or paid apps.
 
 ## Preview
 
