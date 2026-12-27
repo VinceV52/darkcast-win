@@ -66,4 +66,10 @@ Download the latest release from the [**Releases**](https://github.com/VinceV52/
 ```powershell
 git clone [https://github.com/VinceV52/darkcast-win.git](https://github.com/VinceV52/darkcast-win.git)
 cd darkcast-win
-cargo build --release
+cargo build --release```
+
+Credits & Inspiration
+UX and anti-bloat philosophy inspired by macOS's Tinycast.
+
+License
+Darkcast is free software licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only). See LICENSE for the full license text.
