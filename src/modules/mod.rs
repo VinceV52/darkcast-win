@@ -4,6 +4,7 @@ pub mod calc;
 pub mod clipboard;
 pub mod color_picker;
 pub mod emoji;
+pub mod file_search;
 pub mod ocr;
 pub mod process_killer;
 pub mod screenshot;
@@ -37,6 +38,7 @@ pub enum ModuleAction {
     CopyAndHide(String),
     CopyPasteAndHide(String),
     OpenSettingsTab(SettingsTab),
+    ActivateCommand(String),
     SetQuery(String),
     TriggerModule {
         module_id: &'static str,
@@ -58,6 +60,9 @@ pub trait LauncherModule {
     /// Called when the palette hides so modules with short-lived on-demand caches (like process
     /// snapshots or audio endpoint lists) can immediately drop transient memory.
     fn on_palette_hide(&mut self) {}
+    /// Called when the user triggers `/reload` or refreshes module configuration so enabled
+    /// modules with background indexes can refresh without blocking the UI.
+    fn on_reload(&mut self) {}
 
     fn query(&self, input: &str, is_slash_mode: bool) -> Vec<ModuleResult>;
     fn execute(&mut self, action_id: &str) -> ModuleAction;
@@ -184,6 +189,31 @@ impl ModuleRegistry {
         results
     }
 
+    /// Returns the canonical slash command (without leading `/`) for any enabled module matching
+    /// `slash_cmd` case-insensitively.
+    pub fn resolve_active_slash_command(&self, slash_cmd: &str) -> Option<&'static str> {
+        let entry = self.entries.iter().find(|e| {
+            e.instance.is_some()
+                && e.descriptor
+                    .slash_command
+                    .is_some_and(|c| c.eq_ignore_ascii_case(slash_cmd))
+        })?;
+        entry.descriptor.slash_command
+    }
+
+    /// Returns the display name of an enabled module matching `slash_cmd` (without leading `/`).
+    pub fn module_name_for_slash(&self, slash_cmd: &str) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .find(|e| {
+                e.instance.is_some()
+                    && e.descriptor
+                        .slash_command
+                        .is_some_and(|c| c.eq_ignore_ascii_case(slash_cmd))
+            })
+            .map(|e| e.descriptor.name)
+    }
+
     /// Queries a specific enabled module matching `slash_cmd` (without leading `/`).
     pub fn query_slash(&self, slash_cmd: &str, args: &str) -> Option<Vec<ModuleResult>> {
         let cmd_lower = slash_cmd.to_ascii_lowercase();
@@ -218,6 +248,24 @@ impl ModuleRegistry {
             if let Some(module) = entry.instance.as_mut() {
                 module.on_palette_hide();
             }
+        }
+    }
+
+    /// Notifies all currently enabled modules of a `/reload` request.
+    pub fn notify_reload(&mut self) {
+        for entry in &mut self.entries {
+            if let Some(module) = entry.instance.as_mut() {
+                module.on_reload();
+            }
+        }
+    }
+
+    /// Notifies a single enabled module (by id) to reload its state/index.
+    pub fn notify_reload_module(&mut self, id: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.descriptor.id == id)
+            && let Some(module) = entry.instance.as_mut()
+        {
+            module.on_reload();
         }
     }
 }

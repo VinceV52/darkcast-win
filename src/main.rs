@@ -3,12 +3,15 @@
 mod app;
 mod commands;
 mod config;
+mod frecency;
 mod hotkey;
 mod icons;
 mod indexer;
 mod modules;
+mod onboarding;
 mod overlay;
 mod settings;
+mod startup_anim;
 mod surface;
 mod win32;
 
@@ -18,11 +21,21 @@ use crate::app::DarkcastApp;
 use crate::config::Config;
 
 fn main() -> eframe::Result<()> {
+    // Enforce single-instance execution per user session: if Darkcast is already running,
+    // signal the existing instance to wake its palette and exit cleanly with code 0.
+    let _single_instance_guard = match win32::acquire_single_instance_guard() {
+        Some(guard) => guard,
+        None => {
+            win32::signal_existing_instance_wake();
+            return Ok(());
+        }
+    };
+
     let config = Config::load_or_create();
 
     // Reserve transparent canvas space for the 140px top drop path + 54px search pill
-    // + dynamic results drawer + subtle horizontal spring overshoot margin.
-    let canvas_width = config.general.window_width.max(680.0);
+    // + dynamic results drawer + ~116% horizontal liquid spread & detached micro-droplet margin.
+    let canvas_width = (config.general.window_width + 120.0).max(780.0);
     let canvas_height = (config.general.window_height + 180.0).max(620.0);
 
     let mut viewport = egui::ViewportBuilder::default()

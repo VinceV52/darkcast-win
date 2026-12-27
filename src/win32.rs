@@ -6,15 +6,19 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HANDLE,
+    HGLOBAL, HWND, LPARAM, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    DeleteObject, GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, ReleaseDC,
 };
 use windows::Win32::System::DataExchange::{
@@ -31,25 +35,94 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
+    SetProcessWorkingSetSize,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_CONTROL,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, GCLP_HBRBACKGROUND,
-    GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICONINFO, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
-    WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, FindWindowW,
+    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HICON,
+    HWND_BROADCAST, HWND_TOPMOST, ICONINFO, PostMessageW, RegisterWindowMessageW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Named Win32 mutex ensuring only a single Darkcast instance runs per user session.
+pub const SINGLE_INSTANCE_MUTEX_NAME: windows::core::PCWSTR =
+    w!("Local\\Darkcast_SingleInstance_Mutex");
+
+/// Registered Win32 message posted by a duplicate launch to wake the running Darkcast instance.
+pub const WAKE_EXISTING_MSG_NAME: windows::core::PCWSTR = w!("Darkcast_Wake_Existing");
+
+/// Hidden tray/hotkey host window class name used to target an existing Darkcast instance.
+pub const TRAY_HOST_CLASS_NAME: windows::core::PCWSTR = w!("DarkcastTrayHostClass");
+
+/// RAII handle holding the process-lifetime single-instance Win32 mutex.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Attempts to acquire `Local\Darkcast_SingleInstance_Mutex`.
+/// Returns `Some(guard)` if this is the primary instance, or `None` if Darkcast is already running.
+pub fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX_NAME) else {
+            return Some(SingleInstanceGuard(HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+/// Wakes an already-running Darkcast instance via the registered `Darkcast_Wake_Existing` message
+/// (granting foreground permission to its PID first so the palette opens cleanly on top).
+pub fn signal_existing_instance_wake() {
+    unsafe {
+        let wake_msg = RegisterWindowMessageW(WAKE_EXISTING_MSG_NAME);
+        if wake_msg == 0 {
+            return;
+        }
+
+        if let Ok(existing_hwnd) = FindWindowW(TRAY_HOST_CLASS_NAME, None)
+            && !existing_hwnd.0.is_null()
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(existing_hwnd, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            let _ = PostMessageW(Some(existing_hwnd), wake_msg, WPARAM(0), LPARAM(0));
+            return;
+        }
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = PostMessageW(Some(HWND_BROADCAST), wake_msg, WPARAM(0), LPARAM(0));
+    }
+}
 
 /// Decodes the embedded `assets/icon.png` into a compact 64x64 `egui::IconData` for the
 /// `eframe` viewport and immediately drops the full decoded image buffer.
@@ -175,6 +248,298 @@ pub fn extract_hwnd(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
+/// Physical & DPI geometry of the active monitor resolved via
+/// `GetCursorPos` -> `MonitorFromPoint(..., MONITOR_DEFAULTTONEAREST)` -> `GetMonitorInfoW` -> `GetDpiForMonitor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveMonitorLayout {
+    pub monitor_left: i32,
+    pub monitor_top: i32,
+    pub monitor_w: i32,
+    pub monitor_h: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+    pub dpi_scale: f32,
+}
+
+impl ActiveMonitorLayout {
+    /// Exact physical center of the active monitor's work area (`rcWork`).
+    pub fn work_center_px(&self) -> (i32, i32) {
+        (
+            (self.work_left + self.work_right) / 2,
+            (self.work_top + self.work_bottom) / 2,
+        )
+    }
+
+    /// Physical `(x, y, w, h)` for a centered window of logical size `(logical_w, logical_h)`
+    /// strictly centered inside `rcWork`.
+    pub fn centered_modal_rect_px(&self, logical_w: f32, logical_h: f32) -> (i32, i32, i32, i32) {
+        let phys_w = (logical_w * self.dpi_scale).round() as i32;
+        let phys_h = (logical_h * self.dpi_scale).round() as i32;
+        let (cx, cy) = self.work_center_px();
+        (cx - phys_w / 2, cy - phys_h / 2, phys_w, phys_h)
+    }
+
+    /// Logical center of `rcWork` relative to the fullscreen overlay's `(monitor_left, monitor_top)`
+    /// origin, scaled by `pixels_per_point` so the overlay's deep-drop and 720x460 liquid morph
+    /// align pixel-for-pixel with the centered Win32 `HWND`.
+    pub fn overlay_work_center_logical(&self, pixels_per_point: f32) -> egui::Pos2 {
+        let ppp = pixels_per_point.max(0.5);
+        let (cx_px, cy_px) = self.work_center_px();
+        egui::pos2(
+            (cx_px - self.monitor_left) as f32 / ppp,
+            (cy_px - self.monitor_top) as f32 / ppp,
+        )
+    }
+
+    /// Logical dimensions `(width, height)` of the fullscreen overlay covering `rcMonitor`.
+    pub fn overlay_size_logical(&self, pixels_per_point: f32) -> (f32, f32) {
+        let ppp = pixels_per_point.max(0.5);
+        (
+            (self.monitor_w as f32 / ppp).max(320.0),
+            (self.monitor_h as f32 / ppp).max(240.0),
+        )
+    }
+
+    /// Logical outer top-left position `(x, y)` of the fullscreen overlay (`rcMonitor`).
+    pub fn overlay_origin_logical(&self, pixels_per_point: f32) -> egui::Pos2 {
+        let ppp = pixels_per_point.max(0.5);
+        egui::pos2(
+            self.monitor_left as f32 / ppp,
+            self.monitor_top as f32 / ppp,
+        )
+    }
+}
+
+/// Queries the active monitor under the mouse cursor via Win32 `GetCursorPos`,
+/// `MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)`, `GetMonitorInfoW`, and `GetDpiForMonitor`.
+pub fn active_cursor_monitor_layout() -> ActiveMonitorLayout {
+    unsafe {
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let dpi_scale =
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                    && dpi_x >= 48
+                {
+                    dpi_x as f32 / 96.0
+                } else {
+                    1.0
+                };
+            let mon = info.rcMonitor;
+            let work = info.rcWork;
+            return ActiveMonitorLayout {
+                monitor_left: mon.left,
+                monitor_top: mon.top,
+                monitor_w: (mon.right - mon.left).max(640),
+                monitor_h: (mon.bottom - mon.top).max(480),
+                work_left: work.left,
+                work_top: work.top,
+                work_right: work.right,
+                work_bottom: work.bottom,
+                dpi_scale,
+            };
+        }
+
+        let w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+        ActiveMonitorLayout {
+            monitor_left: 0,
+            monitor_top: 0,
+            monitor_w: w,
+            monitor_h: h,
+            work_left: 0,
+            work_top: 0,
+            work_right: w,
+            work_bottom: h,
+            dpi_scale: 1.0,
+        }
+    }
+}
+
+/// Locates a window belonging to the current process by its exact title.
+fn find_owned_window_by_title(title: &str) -> Option<HWND> {
+    let wide_title = to_wide_null(title);
+    unsafe {
+        let hwnd = FindWindowW(None, PCWSTR::from_raw(wide_title.as_ptr())).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut owner_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        (owner_pid == std::process::id()).then_some(hwnd)
+    }
+}
+
+/// Configures a secondary borderless transparent overlay window (located by its unique title
+/// belonging to the current process) as 100% click-through, non-activating, always-on-top,
+/// hidden from Alt+Tab/taskbar, and sized flush across the active monitor's physical bounds.
+pub fn configure_clickthrough_fullscreen_overlay(
+    title: &str,
+    layout: &ActiveMonitorLayout,
+) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    unsafe {
+        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let updated_style = (style
+            & !(WS_CAPTION.0
+                | WS_THICKFRAME.0
+                | WS_BORDER.0
+                | WS_DLGFRAME.0
+                | WS_OVERLAPPEDWINDOW.0))
+            | WS_POPUP.0
+            | WS_VISIBLE.0;
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, updated_style as i32);
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let updated_ex = (ex_style
+            & !(WS_EX_APPWINDOW.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_DLGMODALFRAME.0))
+            | WS_EX_TRANSPARENT.0
+            | WS_EX_LAYERED.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_NOACTIVATE.0;
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, updated_ex as i32);
+
+        apply_dwm_borderless_attributes(hwnd);
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            layout.monitor_left,
+            layout.monitor_top,
+            layout.monitor_w,
+            layout.monitor_h,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        true
+    }
+}
+
+/// One-shot setup for a borderless secondary modal (e.g. Welcome Tour) BEFORE it is revealed:
+/// 1. Strips all legacy Win32 caption/frame/border/sysmenu/min/max bits from `GWL_STYLE` and
+///    forces `WS_POPUP`.
+/// 2. Cloaks the window via `DWMWA_CLOAK = 1` and disables Windows open/close zoom transitions
+///    (`DWMWA_TRANSITIONS_FORCEDISABLED = 1`).
+/// 3. Locks exact centered physical `rcWork` bounds via a single `SetWindowPos` call with
+///    `SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED`.
+/// 4. Calls `ShowWindow(SW_SHOWNOACTIVATE)` once while still cloaked so `egui`/`glow` paints its
+///    first obsidian frame into the swapchain cleanly with zero visible frame flash.
+pub fn prepare_and_show_cloaked_modal(
+    title: &str,
+    layout: &ActiveMonitorLayout,
+    width_logical: f32,
+    height_logical: f32,
+) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    let (x, y, phys_w, phys_h) = layout.centered_modal_rect_px(width_logical, height_logical);
+    unsafe {
+        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let updated_style = (style
+            & !(WS_CAPTION.0
+                | WS_THICKFRAME.0
+                | WS_BORDER.0
+                | WS_DLGFRAME.0
+                | WS_SYSMENU.0
+                | WS_MINIMIZEBOX.0
+                | WS_MAXIMIZEBOX.0
+                | WS_OVERLAPPEDWINDOW.0))
+            | WS_POPUP.0;
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, updated_style as i32);
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let updated_ex = (ex_style
+            & !(WS_EX_APPWINDOW.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_DLGMODALFRAME.0))
+            | WS_EX_TOPMOST.0
+            | WS_EX_TOOLWINDOW.0;
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, updated_ex as i32);
+
+        apply_dwm_borderless_attributes(hwnd);
+
+        let disable_transitions: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable_transitions).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let cloak: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        true
+    }
+}
+
+/// One-shot reveal for a cloaked, pre-painted borderless modal:
+/// uncloaks (`DWMWA_CLOAK = 0`), places it `HWND_TOPMOST` without re-triggering frame redraws,
+/// and grants foreground focus so keyboard navigation works immediately.
+pub fn uncloak_and_focus_modal(title: &str) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    unsafe {
+        let cloak: u32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 /// Applies frameless transparent palette styles at startup: nullifies the GDI class background
 /// brush (`GCLP_HBRBACKGROUND = 0`) so `WM_ERASEBKGND` never flashes solid pixels, strips all
 /// Win32 frame/border flags, disables DWM non-client rendering/shadows, and hides the window from
@@ -295,9 +660,17 @@ unsafe fn apply_dwm_borderless_attributes(hwnd: HWND) {
     }
 }
 
-/// Centers the transparent palette canvas horizontally and anchors it to the top edge (`y = 0`)
-/// of the active monitor under the cursor so the water-drop entrance can fall from the top edge.
-pub fn position_top_center_on_cursor_monitor(hwnd_raw: isize) {
+/// Positions the transparent palette canvas on the active monitor containing the mouse cursor
+/// (`MonitorFromPoint` + `MONITOR_DEFAULTTONEAREST`), accounting for that monitor's effective DPI:
+/// - Horizontally centered within `rcWork`.
+/// - Vertically placed so the search bar (resting at `drop_rest_y_logical` below the canvas top)
+///   lands in the upper-third of the active monitor's work area without clipping top/bottom edges.
+pub fn position_top_center_on_cursor_monitor(
+    hwnd_raw: isize,
+    canvas_w_logical: f32,
+    canvas_h_logical: f32,
+    drop_rest_y_logical: f32,
+) {
     if hwnd_raw == 0 {
         return;
     }
@@ -308,7 +681,7 @@ pub fn position_top_center_on_cursor_monitor(hwnd_raw: isize) {
         if GetCursorPos(&mut cursor).is_err() {
             return;
         }
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -317,28 +690,81 @@ pub fn position_top_center_on_cursor_monitor(hwnd_raw: isize) {
             return;
         }
 
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let dpi_scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 48
+        {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
+        };
+
         let mut rect = Default::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return;
-        }
+        let (fallback_w, fallback_h) = if GetWindowRect(hwnd, &mut rect).is_ok() {
+            (rect.right - rect.left, rect.bottom - rect.top)
+        } else {
+            (
+                (canvas_w_logical * dpi_scale).round() as i32,
+                (canvas_h_logical * dpi_scale).round() as i32,
+            )
+        };
 
-        let win_w = rect.right - rect.left;
+        let phys_w = if canvas_w_logical > 0.0 {
+            (canvas_w_logical * dpi_scale).round() as i32
+        } else {
+            fallback_w
+        };
+        let phys_h = if canvas_h_logical > 0.0 {
+            (canvas_h_logical * dpi_scale).round() as i32
+        } else {
+            fallback_h
+        };
+
         let work = info.rcWork;
-        let work_w = work.right - work.left;
-
-        let target_x = work.left + (work_w - win_w) / 2;
-        let target_y = work.top;
+        let (target_x, target_y) = compute_monitor_upper_third_origin(
+            work.left,
+            work.top,
+            work.right,
+            work.bottom,
+            phys_w,
+            phys_h,
+            (drop_rest_y_logical * dpi_scale).round() as i32,
+        );
 
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             target_x,
             target_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            phys_w,
+            phys_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+}
+
+/// Computes the top-left `(x, y)` physical pixel origin so a canvas of size `(phys_w, phys_h)`
+/// with its search bar at `bar_offset_y` lands centered horizontally and in the upper-third
+/// (~25% down) of the monitor work area without clipping past the top or bottom work bounds.
+pub fn compute_monitor_upper_third_origin(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    phys_w: i32,
+    phys_h: i32,
+    bar_offset_y: i32,
+) -> (i32, i32) {
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+
+    let target_x = work_left + (work_w - phys_w) / 2;
+    let desired_bar_y = work_top + (work_h as f32 * 0.25).round() as i32;
+    let max_y = (work_bottom - phys_h).max(work_top);
+    let target_y = (desired_bar_y - bar_offset_y).clamp(work_top, max_y);
+
+    (target_x, target_y)
 }
 
 /// Shows the palette window and reliably brings it to the foreground across Windows focus locks.
@@ -409,6 +835,24 @@ pub fn shell_execute_target(target: &str) -> Result<(), String> {
     }
     let wide = to_wide_null(trimmed);
     shell_execute_wide(&wide, trimmed)
+}
+
+/// Reveals a file or folder in Windows File Explorer (`explorer.exe /select,"<full_path>"`).
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if clean.is_empty() {
+        return Err("empty path".to_string());
+    }
+
+    Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{clean}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch explorer.exe: {e}"))
 }
 
 fn shell_execute_wide(wide: &[u16], display_label: &str) -> Result<(), String> {
@@ -769,4 +1213,55 @@ pub fn get_clipboard_text() -> Option<String> {
 
 pub fn clipboard_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_upper_third_centers_on_secondary_and_high_dpi_monitors() {
+        // Primary 1080p @ 100% (`work_h = 1040`)
+        let (x1, y1) = compute_monitor_upper_third_origin(0, 0, 1920, 1040, 780, 620, 140);
+        assert_eq!(x1, (1920 - 780) / 2);
+        assert_eq!(y1 + 140, 260); // 25% of 1040
+
+        // Secondary 1440p monitor positioned to the LEFT (negative coordinates) at 150% DPI
+        let (x2, y2) = compute_monitor_upper_third_origin(-2560, 0, 0, 1400, 1170, 930, 210);
+        assert_eq!(x2, -2560 + (2560 - 1170) / 2);
+        assert_eq!(y2 + 210, 350); // 25% of 1400
+
+        // Compact 720p monitor: never clips past top or bottom work bounds
+        let (_, y3) = compute_monitor_upper_third_origin(0, 0, 1280, 680, 780, 620, 140);
+        assert!(y3 >= 0 && y3 + 620 <= 680);
+    }
+
+    #[test]
+    fn active_monitor_layout_maps_rc_work_center_consistently_across_dpi_and_monitors() {
+        // Secondary 1440p monitor to the left (`x = -2560..0`) with 40px taskbar at bottom & 125% DPI
+        let layout = ActiveMonitorLayout {
+            monitor_left: -2560,
+            monitor_top: 0,
+            monitor_w: 2560,
+            monitor_h: 1440,
+            work_left: -2560,
+            work_top: 0,
+            work_right: 0,
+            work_bottom: 1400,
+            dpi_scale: 1.25,
+        };
+
+        assert_eq!(layout.work_center_px(), (-1280, 700));
+        let (mx, my, mw, mh) = layout.centered_modal_rect_px(720.0, 460.0);
+        assert_eq!(mw, 900);
+        assert_eq!(mh, 575);
+        assert_eq!(mx + mw / 2, -1280);
+        assert_eq!(my + mh / 2, 700);
+
+        // Overlay logical work center multiplied back by DPI and added to monitor origin hits exact rcWork center
+        let overlay_center = layout.overlay_work_center_logical(layout.dpi_scale);
+        let reconstructed_x = layout.monitor_left + (overlay_center.x * layout.dpi_scale).round() as i32;
+        let reconstructed_y = layout.monitor_top + (overlay_center.y * layout.dpi_scale).round() as i32;
+        assert_eq!((reconstructed_x, reconstructed_y), (-1280, 700));
+    }
 }

@@ -16,6 +16,7 @@ impl CommandPaletteItem {
     /// Text inserted into the search bar when the user presses `Tab` to autocomplete.
     pub fn autocomplete_text(&self) -> String {
         match &self.action {
+            ModuleAction::ActivateCommand(cmd) => format!("/{cmd} "),
             ModuleAction::SetQuery(q) => q.clone(),
             _ => self.slash.clone(),
         }
@@ -95,7 +96,17 @@ impl CommandRouter {
 
     /// Routes any query beginning with `/` into either an active module slash execution
     /// (`/<cmd> <args>`) or the fuzzy-filtered Command Mode picker.
+    #[allow(dead_code)]
     pub fn route(&mut self, query: &str, modules: &ModuleRegistry) -> CommandRoute {
+        self.route_with_frecency(query, modules, |_| 0)
+    }
+
+    pub fn route_with_frecency(
+        &mut self,
+        query: &str,
+        modules: &ModuleRegistry,
+        frecency_boost: impl Fn(&str) -> i64,
+    ) -> CommandRoute {
         let rest = query.strip_prefix('/').unwrap_or(query);
 
         // If the user typed `/<cmd> <args>` matching an enabled module, hand off to that module.
@@ -145,7 +156,7 @@ impl CommandRouter {
                         action_id: "capture".to_string(),
                     }
                 } else {
-                    ModuleAction::SetQuery(format!("/{cmd} "))
+                    ModuleAction::ActivateCommand(cmd.to_string())
                 };
                 catalog.push(CommandPaletteItem {
                     slash: format!("/{cmd}"),
@@ -158,6 +169,10 @@ impl CommandRouter {
 
         let needle = rest.trim();
         if needle.is_empty() {
+            catalog.sort_by(|a, b| {
+                frecency_boost(&b.slash)
+                    .cmp(&frecency_boost(&a.slash))
+            });
             return CommandRoute::Picker(catalog);
         }
 
@@ -185,7 +200,7 @@ impl CommandRouter {
                 }
             };
 
-            let mut total = base;
+            let mut total = base + frecency_boost(&item.slash);
             if slash_lower == needle_lower {
                 total += 10_000;
             } else if slash_lower.starts_with(&needle_lower) {
@@ -229,6 +244,10 @@ mod tests {
         assert!(all.iter().any(|c| c.slash == "/modules"));
         assert!(all.iter().any(|c| c.slash == "/calc"));
         let calc_item = all.iter().find(|c| c.slash == "/calc").unwrap();
+        assert_eq!(
+            calc_item.action,
+            ModuleAction::ActivateCommand("calc".to_string())
+        );
         assert_eq!(calc_item.autocomplete_text(), "/calc ");
 
         // Disable calculator -> `/calc` disappears from command picker.

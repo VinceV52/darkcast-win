@@ -688,12 +688,24 @@ impl AppMatcher {
         }
     }
 
+    #[cfg(test)]
     pub fn search(
         &mut self,
         entries: &[AppEntry],
         query: &str,
         limit: usize,
         is_hidden: impl Fn(&AppEntry) -> bool,
+    ) -> Vec<usize> {
+        self.search_with_frecency(entries, query, limit, is_hidden, |_| 0)
+    }
+
+    pub fn search_with_frecency(
+        &mut self,
+        entries: &[AppEntry],
+        query: &str,
+        limit: usize,
+        is_hidden: impl Fn(&AppEntry) -> bool,
+        frecency_boost: impl Fn(&AppEntry) -> i64,
     ) -> Vec<usize> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -731,7 +743,7 @@ impl AppMatcher {
                 }
             };
 
-            let mut total = base_score;
+            let mut total = base_score + frecency_boost(entry);
             if entry.name_lower == query_lower {
                 total += 10_000;
             } else if entry.name_lower.starts_with(&query_lower) {
@@ -892,5 +904,39 @@ mod tests {
         let filtered = matcher.search(&entries, "code", 10, |e| e.name == "Code");
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().all(|&i| entries[i].name != "Code"));
+    }
+
+    #[test]
+    fn frecency_boost_floats_frequent_app_to_first_on_short_prefix() {
+        let entries = vec![
+            sample_entry("Calculator", EntryKind::Application),
+            sample_entry("Chrome", EntryKind::Application),
+            sample_entry("Code", EntryKind::Application),
+        ];
+        let mut matcher = AppMatcher::new();
+
+        // Without frecency, alphabetical tie-break puts Calculator first for "c".
+        let baseline = matcher.search(&entries, "c", 5, |_| false);
+        assert_eq!(entries[baseline[0]].name, "Calculator");
+
+        // With frecency boost on Chrome, "c" floats Chrome to #1 immediately.
+        let boosted = matcher.search_with_frecency(
+            &entries,
+            "c",
+            5,
+            |_| false,
+            |e| if e.name == "Chrome" { 2_400 } else { 0 },
+        );
+        assert_eq!(entries[boosted[0]].name, "Chrome");
+
+        // Explicit exact match ("code") still beats Chrome's frecency boost.
+        let exact = matcher.search_with_frecency(
+            &entries,
+            "code",
+            5,
+            |_| false,
+            |e| if e.name == "Chrome" { 8_000 } else { 0 },
+        );
+        assert_eq!(entries[exact[0]].name, "Code");
     }
 }

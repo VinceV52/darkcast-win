@@ -71,6 +71,7 @@ struct HostState {
     clipboard_hotkey: Option<HotkeySpec>,
     clipboard_enabled: bool,
     taskbar_created_msg: u32,
+    wake_existing_msg: u32,
     tray_icon: Option<HICON>,
 }
 
@@ -205,7 +206,7 @@ fn run_win32_host(
             return;
         };
 
-        let class_name = w!("DarkcastTrayHostClass");
+        let class_name = win32::TRAY_HOST_CLASS_NAME;
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(host_wnd_proc),
             hInstance: hmodule.into(),
@@ -232,6 +233,7 @@ fn run_win32_host(
         };
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let wake_existing_msg = RegisterWindowMessageW(win32::WAKE_EXISTING_MSG_NAME);
         let tray_icon = win32::create_tray_hicon();
         let state = Box::new(HostState {
             tx,
@@ -242,6 +244,7 @@ fn run_win32_host(
             clipboard_hotkey,
             clipboard_enabled,
             taskbar_created_msg,
+            wake_existing_msg,
             tray_icon,
         });
         let state_ptr = Box::into_raw(state);
@@ -462,6 +465,11 @@ unsafe extern "system" fn host_wnd_proc(
             unsafe {
                 add_or_update_tray_icon(hwnd, icon, &label, true);
             }
+            return LRESULT(0);
+        }
+
+        if state.wake_existing_msg != 0 && msg == state.wake_existing_msg {
+            dispatch_event(state, AppEvent::ShowPalette);
             return LRESULT(0);
         }
 

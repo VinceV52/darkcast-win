@@ -23,6 +23,7 @@ pub struct Config {
     pub ocr: OcrConfig,
     pub emoji: EmojiConfig,
     pub bangs: BangsConfig,
+    pub file_search: FileSearchConfig,
     pub snippets: Vec<SnippetEntry>,
     pub aliases: Vec<AliasEntry>,
     pub hidden_apps: Vec<String>,
@@ -38,6 +39,8 @@ pub struct GeneralConfig {
     pub window_height: f32,
     pub start_at_login: bool,
     pub show_app_location: bool,
+    pub startup_animation: bool,
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +265,112 @@ impl Default for BangsConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileSearchConfig {
+    pub search_dirs: Vec<String>,
+    pub excluded_dirs: Vec<String>,
+    pub max_depth: usize,
+    pub max_files: usize,
+}
+
+impl FileSearchConfig {
+    pub const DEFAULT_EXCLUDED_DIRS: &'static [&'static str] = &[
+        "node_modules",
+        "target",
+        ".git",
+        "AppData",
+        "$Recycle.Bin",
+        ".venv",
+        "dist",
+        "build",
+    ];
+    pub const DEFAULT_MAX_DEPTH: usize = 4;
+    pub const DEFAULT_MAX_FILES: usize = 15_000;
+
+    /// Resolves the user's personal folders (`Desktop`, `Documents`, `Downloads`, `Pictures`)
+    /// dynamically via `directories::UserDirs` (never hardcoded).
+    pub fn default_search_dirs() -> Vec<String> {
+        let mut dirs = Vec::with_capacity(4);
+        if let Some(user_dirs) = UserDirs::new() {
+            for candidate in [
+                user_dirs.desktop_dir(),
+                user_dirs.document_dir(),
+                user_dirs.download_dir(),
+                user_dirs.picture_dir(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let s = candidate.to_string_lossy().to_string();
+                if !s.is_empty() && !dirs.iter().any(|d: &String| d.eq_ignore_ascii_case(&s)) {
+                    dirs.push(s);
+                }
+            }
+        }
+        dirs
+    }
+
+    pub fn add_search_dir(&mut self, raw_dir: &str) -> Result<(), String> {
+        let cleaned = raw_dir.trim().trim_matches('"').trim();
+        if cleaned.is_empty() {
+            return Err("Please enter a folder path (e.g. D:\\Projects).".to_string());
+        }
+        let expanded = expand_search_dir_path(cleaned);
+        if !expanded.is_dir() {
+            return Err(format!("Folder does not exist: {cleaned}"));
+        }
+        let canonical_str = expanded.to_string_lossy().to_string();
+        if self.search_dirs.iter().any(|existing| {
+            existing.eq_ignore_ascii_case(cleaned) || existing.eq_ignore_ascii_case(&canonical_str)
+        }) {
+            return Err("This folder is already in your File Search list.".to_string());
+        }
+        self.search_dirs.push(canonical_str);
+        Ok(())
+    }
+
+    pub fn remove_search_dir(&mut self, dir: &str) -> bool {
+        let before = self.search_dirs.len();
+        self.search_dirs
+            .retain(|existing| !existing.eq_ignore_ascii_case(dir));
+        self.search_dirs.len() != before
+    }
+}
+
+/// Expands `%ENV_VAR%` tokens and a leading `~` to a filesystem `PathBuf`.
+pub fn expand_search_dir_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let expanded = crate::icons::expand_env_vars(trimmed);
+    if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+        && let Some(user_dirs) = UserDirs::new()
+    {
+        return user_dirs.home_dir().join(rest);
+    }
+    if expanded == "~"
+        && let Some(user_dirs) = UserDirs::new()
+    {
+        return user_dirs.home_dir().to_path_buf();
+    }
+    PathBuf::from(expanded)
+}
+
+impl Default for FileSearchConfig {
+    fn default() -> Self {
+        Self {
+            search_dirs: Self::default_search_dirs(),
+            excluded_dirs: Self::DEFAULT_EXCLUDED_DIRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_files: Self::DEFAULT_MAX_FILES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnippetEntry {
     pub name: String,
     pub keyword: String,
@@ -295,6 +404,8 @@ impl Default for GeneralConfig {
             window_height: 440.0,
             start_at_login: false,
             show_app_location: true,
+            startup_animation: true,
+            onboarding_completed: false,
         }
     }
 }
@@ -702,6 +813,12 @@ impl Config {
         self.bangs
             .entries
             .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+        self.file_search.max_depth = self.file_search.max_depth.clamp(1, 32);
+        self.file_search.max_files = self.file_search.max_files.clamp(100, 250_000);
+        self.file_search.search_dirs.retain(|d| !d.trim().is_empty());
+        self.file_search
+            .excluded_dirs
+            .retain(|d| !d.trim().is_empty());
         self.hidden_apps.retain(|h| !h.trim().is_empty());
         self.custom_scan_dirs.retain(|d| !d.trim().is_empty());
     }
@@ -716,6 +833,8 @@ window_width = 680.0
 window_height = 440.0
 start_at_login = false
 show_app_location = true
+startup_animation = true
+onboarding_completed = false
 
 [launcher]
 index_start_menu = true
@@ -777,6 +896,8 @@ mod tests {
             toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("default template must be valid TOML");
         assert_eq!(parsed.general.hotkey, "Alt+Space");
         assert!(parsed.general.show_app_location);
+        assert!(parsed.general.startup_animation);
+        assert!(!parsed.general.onboarding_completed);
         assert!(!parsed.general.start_at_login);
         assert!(parsed.modules.calculator.enabled);
         assert!(parsed.modules.clipboard.enabled);
@@ -836,5 +957,36 @@ mod tests {
         assert!(!Config::migrate_legacy_dir(&legacy, &new_dir));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_search_config_defaults_and_round_trip() {
+        let cfg = FileSearchConfig::default();
+        assert_eq!(cfg.max_depth, 4);
+        assert_eq!(cfg.max_files, 15_000);
+        assert_eq!(
+            cfg.excluded_dirs,
+            vec![
+                "node_modules",
+                "target",
+                ".git",
+                "AppData",
+                "$Recycle.Bin",
+                ".venv",
+                "dist",
+                "build"
+            ]
+        );
+        assert!(
+            !cfg.search_dirs.is_empty(),
+            "UserDirs should resolve at least one personal folder on Windows"
+        );
+
+        let full = Config::default();
+        assert!(!full.modules.is_enabled("file_search", false));
+        let serialized = toml::to_string_pretty(&full).expect("config should serialize");
+        assert!(serialized.contains("[file_search]"));
+        let reparsed: Config = toml::from_str(&serialized).expect("config should reparse");
+        assert_eq!(reparsed.file_search, full.file_search);
     }
 }
