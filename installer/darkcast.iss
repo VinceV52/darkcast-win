@@ -1,5 +1,5 @@
 ﻿#define MyAppName "Darkcast"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.1"
 #define MyAppPublisher "VinceV52"
 #define MyAppURL "https://github.com/VinceV52/darkcast-win"
 #define MyAppExeName "Darkcast.exe"

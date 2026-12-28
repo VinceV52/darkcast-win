@@ -315,15 +315,17 @@ pub struct DarkcastApp {
     selected_index: usize,
     scroll_to_selection: bool,
     hwnd: Option<isize>,
+    prev_foreground_hwnd: Option<isize>,
     visible: bool,
+    initial_park_confirmed: bool,
+    pending_onscreen_snap: bool,
+    warmup_frames: u8,
     pending_hide_frames: u8,
-    frames_until_uncloak: u8,
     pending_working_set_trim: bool,
     pending_auto_paste: bool,
     should_exit: bool,
     request_search_focus: bool,
     move_search_cursor_end: bool,
-    needs_style_flush: bool,
     shown_at: Option<Instant>,
     anim_started_at: Option<Instant>,
     seen_focus_since_show: bool,
@@ -338,6 +340,13 @@ pub struct DarkcastApp {
 
 impl DarkcastApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut config: Config) -> Self {
+        // Clear the shared Win32 window class background brush to NULL (`GCLP_HBRBACKGROUND = 0`)
+        // and suppress `WM_ERASEBKGND` before frame 0 so neither the palette, startup overlay, nor
+        // Welcome Tour ever flashes Windows' default white brush on launch (without cloaking).
+        if let Some(hwnd) = win32::extract_hwnd(cc) {
+            win32::clear_class_background_brush(hwnd);
+        }
+
         configure_native_fonts(&cc.egui_ctx);
         configure_visuals(&cc.egui_ctx);
         win32::migrate_legacy_start_at_login();
@@ -357,12 +366,17 @@ impl DarkcastApp {
         let icon_cache = IconCache::new(cc.egui_ctx.clone());
         let surfaces = SurfaceTextures::new(&cc.egui_ctx);
         let mut startup_anim = StartupAnimation::new();
-        let mut welcome_tour = WelcomeTour::new();
+        let welcome_tour = WelcomeTour::new();
         let pending_first_run_onboarding = !config.general.onboarding_completed;
         if config.general.startup_animation && pending_first_run_onboarding {
             let layout = win32::active_cursor_monitor_layout();
-            startup_anim.trigger_with_welcome_morph(&cc.egui_ctx, layout);
-            welcome_tour.stage_hidden(&cc.egui_ctx, layout);
+            // Single-viewport handoff: StartupAnimation renders the centered 720x460 Welcome Tour
+            // directly inside the same overlay viewport at `elapsed >= 3.15s` (no second window).
+            startup_anim.trigger_with_welcome_morph(
+                &cc.egui_ctx,
+                layout,
+                win32::get_external_foreground_window(),
+            );
         } else if config.general.startup_animation {
             startup_anim.trigger(&cc.egui_ctx);
         } else if pending_first_run_onboarding {
@@ -426,15 +440,17 @@ impl DarkcastApp {
             selected_index: 0,
             scroll_to_selection: false,
             hwnd: None,
+            prev_foreground_hwnd: None,
             visible: false,
+            initial_park_confirmed: false,
+            pending_onscreen_snap: false,
+            warmup_frames: 0,
             pending_hide_frames: 0,
-            frames_until_uncloak: 0,
             pending_working_set_trim: false,
             pending_auto_paste: false,
             should_exit: false,
             request_search_focus: false,
             move_search_cursor_end: false,
-            needs_style_flush: false,
             shown_at: None,
             anim_started_at: None,
             seen_focus_since_show: false,
@@ -789,24 +805,24 @@ impl DarkcastApp {
         initial_command: Option<String>,
         open_settings: bool,
     ) {
-        let was_hidden = !self.visible || self.pending_hide_frames > 0;
-
-        // 1. Cloak via DWMWA_CLOAK before showing so Windows never flashes a stale swapchain
-        //    or GDI background frame on wake.
-        if was_hidden && let Some(hwnd) = self.hwnd {
-            win32::set_window_cloaked(hwnd, true);
+        let was_parked = !self.visible || self.pending_hide_frames > 0;
+        if was_parked {
+            self.prev_foreground_hwnd = win32::get_external_foreground_window();
         }
 
-        // 2. Reset search input, animation progress (0.0), and palette state before waking.
+        // 1. Reset search input, animation progress (0.0), and palette state while still parked
+        //    off-screen at (-32000, -32000). Paint 1 clean transparent warmup frame off-screen
+        //    before snapping onto the active monitor so DWM never flashes over MPO games/apps.
         self.visible = true;
+        self.initial_park_confirmed = true;
+        self.pending_onscreen_snap = was_parked;
+        self.warmup_frames = 0;
         self.pending_hide_frames = 0;
-        self.frames_until_uncloak = if was_hidden { 2 } else { 0 };
         self.shown_at = Some(Instant::now());
         self.anim_started_at = None;
         self.seen_focus_since_show = false;
         self.request_search_focus = !open_settings;
         self.move_search_cursor_end = false;
-        self.needs_style_flush = true;
         self.drawer_height = 0.0;
         self.last_anim_tick = Some(Instant::now());
         self.settings_open = open_settings;
@@ -822,15 +838,18 @@ impl DarkcastApp {
         self.scroll_to_selection = true;
         self.refresh_results();
 
-        // 3. Position on the cursor's active monitor (upper-third, DPI-scaled), make visible, and
-        //    focus while still cloaked; ui() will uncloak once clean frames are presented.
-        if let Some(hwnd) = self.hwnd {
+        // If already on-screen, ensure focus immediately; if parked off-screen, ui() will paint
+        // 1 clean transparent frame off-screen and then snap onto the cursor monitor in one shot.
+        if !was_parked && let Some(hwnd) = self.hwnd {
             let (canvas_w, canvas_h) = self.canvas_logical_size();
-            win32::position_top_center_on_cursor_monitor(hwnd, canvas_w, canvas_h, DROP_REST_Y);
-            win32::show_and_focus_window(hwnd);
+            let bar_center_offset = DROP_REST_Y + SEARCH_BAR_HEIGHT * 0.5;
+            win32::snap_and_focus_palette_on_cursor_monitor(
+                hwnd,
+                canvas_w,
+                canvas_h,
+                bar_center_offset,
+            );
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
 
@@ -838,13 +857,13 @@ impl DarkcastApp {
         if !self.visible || self.pending_hide_frames > 0 {
             return;
         }
+        self.pending_onscreen_snap = false;
+        self.warmup_frames = 0;
         self.pending_hide_frames = 2;
-        self.frames_until_uncloak = 0;
         self.shown_at = None;
         self.anim_started_at = None;
         self.seen_focus_since_show = false;
         self.request_search_focus = false;
-        self.needs_style_flush = false;
         self.settings_open = false;
         self.settings_state.reset_transient();
         self.drawer_height = 0.0;
@@ -858,23 +877,28 @@ impl DarkcastApp {
     }
 
     fn finalize_hide(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
         self.visible = false;
+        self.pending_onscreen_snap = false;
+        self.warmup_frames = 0;
         self.pending_hide_frames = 0;
-        self.frames_until_uncloak = 0;
         if let Some(hwnd) = self.hwnd {
-            win32::set_window_cloaked(hwnd, true);
-            win32::hide_window(hwnd);
+            // Keep the OpenGL window alive and warm off-screen at (-32000, -32000) so waking
+            // over fullscreen/borderless games or GPU apps never flashes an uninitialized surface.
+            win32::park_window_offscreen(hwnd);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(prev) = self.prev_foreground_hwnd.take() {
+            win32::restore_foreground_window(prev);
+        }
         self.modules.notify_palette_hide();
 
-        // Simulate Ctrl+V strictly after hide_window returns foreground focus to the previous app.
+        // Simulate Ctrl+V strictly after focus returns to the previous app.
         if self.pending_auto_paste {
             self.pending_auto_paste = false;
             win32::simulate_paste_after_delay(60);
         }
 
-        // Only trim working-set pages after the window is hidden, never during wake.
+        // Only trim working-set pages after the window is parked off-screen, never during wake.
         if self.pending_working_set_trim {
             self.pending_working_set_trim = false;
             win32::trim_working_set();
@@ -1238,11 +1262,12 @@ impl DarkcastApp {
         }
 
         if actions.replay_welcome_tour {
+            let prev_fg = self.prev_foreground_hwnd;
             self.hide_palette(ctx);
             self.pending_first_run_onboarding = false;
             let layout = win32::active_cursor_monitor_layout();
-            self.startup_anim.trigger_with_welcome_morph(ctx, layout);
-            self.welcome_tour.stage_hidden(ctx, layout);
+            self.startup_anim
+                .trigger_with_welcome_morph(ctx, layout, prev_fg);
             return;
         }
 
@@ -1578,13 +1603,20 @@ impl eframe::App for DarkcastApp {
             && let Some(hwnd) = win32::extract_hwnd(frame)
         {
             win32::configure_palette_window(hwnd);
-            let (canvas_w, canvas_h) = self.canvas_logical_size();
-            win32::position_top_center_on_cursor_monitor(hwnd, canvas_w, canvas_h, DROP_REST_Y);
             if !self.visible {
-                win32::set_window_cloaked(hwnd, true);
-                win32::hide_window(hwnd);
+                win32::park_window_offscreen(hwnd);
+                // Request 1 follow-up tick so frame 2 confirms off-screen parking after
+                // `eframe`'s first-frame `post_rendering` calls `set_visible(true)`.
+                ctx.request_repaint();
             }
             self.hwnd = Some(hwnd);
+        } else if !self.visible
+            && !self.initial_park_confirmed
+            && let Some(hwnd) = self.hwnd
+        {
+            win32::configure_palette_window(hwnd);
+            win32::park_window_offscreen(hwnd);
+            self.initial_park_confirmed = true;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.should_exit {
@@ -1598,28 +1630,27 @@ impl eframe::App for DarkcastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Drive the optional one-shot click-through startup animation overlay even while the
-        // main launcher palette window stays hidden at startup.
-        // At `elapsed >= 3.15s`, `tick()` returns `true` so we reveal the hidden pre-positioned
-        // Welcome Tour HWND in-place at the exact physical center of `rcWork`.
-        if self.startup_anim.tick(&ctx) {
+        // Drive the single-viewport startup animation overlay (which seamlessly transitions into
+        // the interactive centered `720x460` Welcome Tour at `elapsed >= 3.15s` with zero second
+        // window creation), and persist `onboarding_completed = true` when the user finishes.
+        let anim_tick = self.startup_anim.tick(&ctx);
+        if anim_tick.tour_completed {
             self.pending_first_run_onboarding = false;
-            self.welcome_tour.reveal(&ctx);
+            if !self.config.general.onboarding_completed {
+                self.config.general.onboarding_completed = true;
+                let _ = self.config.save();
+            }
         } else if self.pending_first_run_onboarding
             && !self.startup_anim.is_active()
             && !self.welcome_tour.is_active()
         {
-            // Startup animation disabled on first run: open Welcome Tour centered immediately.
+            // Startup animation disabled on first run: open standalone Welcome Tour directly.
             self.pending_first_run_onboarding = false;
             self.welcome_tour.open(&ctx);
         }
 
-        // Drive the Welcome Tour secondary viewport; destroy the startup overlay the exact frame
-        // the Welcome Tour uncloaks in-place, and persist `onboarding_completed = true` on close.
+        // Drive standalone fallback Welcome Tour (only active when startup animation is disabled).
         let tour_tick = self.welcome_tour.tick(&ctx);
-        if tour_tick.uncloaked_in_place {
-            self.startup_anim.finish_handoff(&ctx);
-        }
         if tour_tick.completed && !self.config.general.onboarding_completed {
             self.config.general.onboarding_completed = true;
             let _ = self.config.save();
@@ -1642,24 +1673,30 @@ impl eframe::App for DarkcastApp {
             return;
         }
 
-        if self.needs_style_flush {
-            if let Some(hwnd) = self.hwnd {
-                win32::enforce_visible_borderless_style(hwnd);
-            }
-            self.needs_style_flush = false;
-        }
-
-        // Wait until fresh clean transparent frames have been presented to the GPU swapchain
-        // before uncloaking the window via DWMWA_CLOAK = FALSE.
-        if self.frames_until_uncloak > 0 {
-            self.frames_until_uncloak -= 1;
-            if self.frames_until_uncloak == 0 {
-                if let Some(hwnd) = self.hwnd {
-                    win32::set_window_cloaked(hwnd, false);
-                }
-            } else {
+        // Off-screen 1-frame transparent warmup before snapping onto the active monitor so DWM
+        // never composites an uninitialized OpenGL frame when pulling a game out of MPO.
+        if self.pending_onscreen_snap {
+            if self.warmup_frames < 1 {
+                self.warmup_frames += 1;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |_ui| {});
                 ctx.request_repaint();
+                return;
             }
+            if let Some(hwnd) = self.hwnd {
+                let (canvas_w, canvas_h) = self.canvas_logical_size();
+                let bar_center_offset = DROP_REST_Y + SEARCH_BAR_HEIGHT * 0.5;
+                win32::snap_and_focus_palette_on_cursor_monitor(
+                    hwnd,
+                    canvas_w,
+                    canvas_h,
+                    bar_center_offset,
+                );
+            }
+            self.pending_onscreen_snap = false;
+            self.shown_at = Some(Instant::now());
+            self.anim_started_at = Some(Instant::now());
         }
 
         // Complete any active 120ms "Copied!" micro-feedback flash before hiding the palette.
@@ -1728,12 +1765,8 @@ impl eframe::App for DarkcastApp {
             .map_or(1.0 / 60.0, |prev| prev.elapsed().as_secs_f32())
             .clamp(0.001, 0.05);
 
-        let entrance_elapsed = if self.frames_until_uncloak > 0 {
-            0.0
-        } else {
-            let anim_start = *self.anim_started_at.get_or_insert(now);
-            anim_start.elapsed().as_secs_f32()
-        };
+        let anim_start = *self.anim_started_at.get_or_insert(now);
+        let entrance_elapsed = anim_start.elapsed().as_secs_f32();
 
         let mut clicked_row: Option<usize> = None;
         let mut clicked_outside = false;

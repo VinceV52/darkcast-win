@@ -1,13 +1,14 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use eframe::egui::epaint::{Mesh, Vertex};
 
 use crate::onboarding::{
-    TOUR_CORNER_RADIUS, TOUR_HEIGHT, TOUR_WIDTH, paint_tour_backdrop_with_alpha,
+    TOUR_CORNER_RADIUS, TOUR_HEIGHT, TOUR_WIDTH, TourCardState, paint_tour_backdrop_with_alpha,
+    render_tour_card_ui,
 };
 use crate::surface::paint_blood_drop;
 use crate::win32;
@@ -40,9 +41,15 @@ const PULSE_SEGMENTS: usize = 48;
 struct SharedAnimState {
     started_at: Mutex<Option<Instant>>,
     win32_styled: AtomicBool,
+    warmup_frames: AtomicU8,
+    snapped_on_screen: AtomicBool,
     morph_to_welcome: bool,
     layout: win32::ActiveMonitorLayout,
-    handoff_ready: AtomicBool,
+    tour_active: AtomicBool,
+    last_passthrough: AtomicBool,
+    prev_foreground_hwnd: AtomicIsize,
+    tour_state: Mutex<TourCardState>,
+    tour_completed: AtomicBool,
     finished: AtomicBool,
 }
 
@@ -50,8 +57,13 @@ struct ActivePlayback {
     viewport_id: egui::ViewportId,
     state: Arc<SharedAnimState>,
     layout: win32::ActiveMonitorLayout,
-    handoff_dispatched: bool,
-    handoff_dispatched_at: Option<Instant>,
+}
+
+/// Outcome returned by `StartupAnimation::tick`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartupAnimTick {
+    /// True on the frame the user skips or completes the embedded Welcome Tour.
+    pub tour_completed: bool,
 }
 
 /// Manages the optional one-shot click-through fullscreen startup animation overlay.
@@ -80,28 +92,20 @@ impl StartupAnimation {
     /// Triggers (or restarts) the standard 2.65s 3-phase startup animation overlay on the active monitor.
     pub fn trigger(&mut self, ctx: &egui::Context) {
         let layout = win32::active_cursor_monitor_layout();
-        self.trigger_internal(ctx, layout, false);
+        self.trigger_internal(ctx, layout, false, None);
     }
 
     /// Triggers the first-run / replay 3.15s startup animation locked to `layout`'s Win32 `rcWork`
-    /// center: droplet drops straight down `work_center.x` and morphs symmetrically outward into
-    /// the centered `720x460` Welcome Tour card.
+    /// center: droplet drops straight down `work_center.x`, morphs symmetrically outward into the
+    /// centered `720x460` Welcome Tour card, and seamlessly transitions the **same** viewport into
+    /// interactive Welcome Tour mode with zero second window creation.
     pub fn trigger_with_welcome_morph(
         &mut self,
         ctx: &egui::Context,
         layout: win32::ActiveMonitorLayout,
+        prev_foreground_hwnd: Option<isize>,
     ) {
-        self.trigger_internal(ctx, layout, true);
-    }
-
-    /// Immediately finishes and destroys the overlay viewport once the Welcome Tour has uncloaked
-    /// in-place on top of the settled `720x460` card.
-    pub fn finish_handoff(&mut self, ctx: &egui::Context) {
-        if let Some(active) = &self.active {
-            active.state.finished.store(true, Ordering::Release);
-            ctx.send_viewport_cmd_to(active.viewport_id, egui::ViewportCommand::Close);
-            ctx.request_repaint();
-        }
+        self.trigger_internal(ctx, layout, true, prev_foreground_hwnd);
     }
 
     fn trigger_internal(
@@ -109,21 +113,33 @@ impl StartupAnimation {
         ctx: &egui::Context,
         layout: win32::ActiveMonitorLayout,
         morph_to_welcome: bool,
+        prev_foreground_hwnd: Option<isize>,
     ) {
         if let Some(prev) = self.active.take() {
             prev.state.finished.store(true, Ordering::Release);
+            ctx.send_viewport_cmd_to(prev.viewport_id, egui::ViewportCommand::Close);
         }
 
         self.generation = self.generation.wrapping_add(1);
         self.pending_trim_frames = 0;
 
+        let initial_prev_fg = prev_foreground_hwnd
+            .or_else(win32::get_external_foreground_window)
+            .unwrap_or(0);
+
         let viewport_id = egui::ViewportId::from_hash_of(("darkcast_startup_anim", self.generation));
         let state = Arc::new(SharedAnimState {
             started_at: Mutex::new(None),
             win32_styled: AtomicBool::new(false),
+            warmup_frames: AtomicU8::new(0),
+            snapped_on_screen: AtomicBool::new(false),
             morph_to_welcome,
             layout,
-            handoff_ready: AtomicBool::new(false),
+            tour_active: AtomicBool::new(false),
+            last_passthrough: AtomicBool::new(true),
+            prev_foreground_hwnd: AtomicIsize::new(initial_prev_fg),
+            tour_state: Mutex::new(TourCardState::new()),
+            tour_completed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         });
 
@@ -131,50 +147,27 @@ impl StartupAnimation {
             viewport_id,
             state,
             layout,
-            handoff_dispatched: false,
-            handoff_dispatched_at: None,
         });
 
         ctx.request_repaint();
     }
 
-    /// Drives the deferred overlay viewport while active, and performs strict teardown +
-    /// working-set trim on completion.
-    ///
-    /// Returns `true` on the exact frame `elapsed >= 3.15s` when running with
-    /// `morph_to_welcome == true`, signaling the caller to reveal the pre-positioned Welcome Tour
-    /// `HWND` in-place.
-    pub fn tick(&mut self, ctx: &egui::Context) -> bool {
-        let mut handoff_now = false;
-
-        if let Some(active) = &mut self.active {
-            if active.state.morph_to_welcome
-                && !active.handoff_dispatched
-                && active.state.handoff_ready.load(Ordering::Acquire)
-            {
-                active.handoff_dispatched = true;
-                active.handoff_dispatched_at = Some(Instant::now());
-                handoff_now = true;
-                ctx.request_repaint();
-            } else if let Some(dispatched_at) = active.handoff_dispatched_at {
-                // Safety ceiling: if Welcome Tour hasn't signalled uncloak within 180ms, close anyway.
-                if dispatched_at.elapsed().as_millis() >= 180 {
-                    active.state.finished.store(true, Ordering::Release);
-                } else {
-                    ctx.request_repaint();
-                }
-            }
-        }
+    /// Drives the deferred single-viewport overlay (both startup animation and, when
+    /// `morph_to_welcome == true`, the embedded centered `720x460` Welcome Tour) and performs
+    /// strict teardown + working-set trim (`SetProcessWorkingSetSize`) on completion.
+    pub fn tick(&mut self, ctx: &egui::Context) -> StartupAnimTick {
+        let mut out = StartupAnimTick::default();
 
         if let Some(active) = &self.active
             && active.state.finished.load(Ordering::Acquire)
         {
+            out.tour_completed = active.state.tour_completed.load(Ordering::Acquire);
             // Dropping `self.active` stops emitting `show_viewport_deferred` on this frame, so
             // `eframe` immediately destroys the child window & GL surface via `remove_viewports_not_in`.
             self.active = None;
             self.pending_trim_frames = 2;
             ctx.request_repaint();
-            return handoff_now;
+            return out;
         }
 
         if self.pending_trim_frames > 0 {
@@ -187,15 +180,19 @@ impl StartupAnimation {
         }
 
         let Some(active) = &self.active else {
-            return handoff_now;
+            return out;
         };
 
         let (logical_w, logical_h) = active.layout.overlay_size_logical(active.layout.dpi_scale);
-        let origin_logical = active.layout.overlay_origin_logical(active.layout.dpi_scale);
 
+        // Spawn visible but initially off-screen at (-32000, -32000) so OpenGL/egui warms up
+        // frames 0 and 1 off-screen with zero whole-screen flash and zero DWMWA_CLOAK stall.
         let builder = egui::ViewportBuilder::default()
             .with_title(OVERLAY_WINDOW_TITLE)
-            .with_position(origin_logical)
+            .with_position(egui::pos2(
+                win32::OFFSCREEN_POS_LOGICAL,
+                win32::OFFSCREEN_POS_LOGICAL,
+            ))
             .with_inner_size([logical_w, logical_h])
             .with_decorations(false)
             .with_transparent(true)
@@ -212,12 +209,35 @@ impl StartupAnimation {
             let vctx = ui.ctx().clone();
 
             if !state.win32_styled.load(Ordering::Acquire)
-                && win32::configure_clickthrough_fullscreen_overlay(
-                    OVERLAY_WINDOW_TITLE,
-                    &state.layout,
-                )
+                && win32::prepare_offscreen_overlay(OVERLAY_WINDOW_TITLE, &state.layout)
             {
                 state.win32_styled.store(true, Ordering::Release);
+            }
+
+            // Off-screen frame-0 & frame-1 swapchain warmup: clear both buffers to transparent
+            // completely off-screen before snapping the overlay onto the active monitor on frame 2.
+            let warmup = state.warmup_frames.load(Ordering::Acquire);
+            if warmup < 2 {
+                state.warmup_frames.store(warmup + 1, Ordering::Release);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |_ui| {});
+                vctx.request_repaint();
+                return;
+            }
+
+            // Frame 2 (one-shot): snap the warmed transparent overlay onto exact monitor bounds
+            // via `SetWindowPos` and start the animation timer from this exact frame.
+            if !state.snapped_on_screen.load(Ordering::Acquire) {
+                if win32::snap_overlay_to_monitor(OVERLAY_WINDOW_TITLE, &state.layout) {
+                    state.snapped_on_screen.store(true, Ordering::Release);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |_ui| {});
+                    vctx.request_repaint();
+                    return;
+                }
             }
 
             let elapsed = {
@@ -241,42 +261,108 @@ impl StartupAnimation {
             let ppp = vctx.pixels_per_point().max(0.5);
             let work_center = state.layout.overlay_work_center_logical(ppp);
 
+            if state.morph_to_welcome && elapsed >= MORPH_END {
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    close_embedded_tour(&vctx, &state);
+                    return;
+                }
+
+                // Dynamic Win32 physical cursor hit-test against the centered 720x460 card rect
+                // (never relying on `egui` pointer state, which pauses while passthrough is true).
+                let is_inside_card = win32::cursor_pos_px().is_some_and(|(px, py)| {
+                    state
+                        .layout
+                        .point_in_centered_modal_px(px, py, TOUR_WIDTH, TOUR_HEIGHT)
+                });
+                let should_passthrough = !is_inside_card;
+
+                // Single-viewport handoff: transition into interactive Welcome Tour mode with
+                // immediate keyboard focus, while keeping clicks outside the card passed through.
+                if !state.tour_active.swap(true, Ordering::AcqRel) {
+                    if let Some(live_fg) = win32::get_external_foreground_window() {
+                        state.prev_foreground_hwnd.store(live_fg, Ordering::Release);
+                    }
+                    win32::activate_overlay_for_tour(OVERLAY_WINDOW_TITLE, should_passthrough);
+                    vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if should_passthrough != state.last_passthrough.load(Ordering::Acquire) {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(
+                            should_passthrough,
+                        ));
+                        state
+                            .last_passthrough
+                            .store(should_passthrough, Ordering::Release);
+                    }
+                    let mut guard = state.tour_state.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = TourCardState::new();
+                } else if should_passthrough != state.last_passthrough.load(Ordering::Acquire) {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(
+                        should_passthrough,
+                    ));
+                    state
+                        .last_passthrough
+                        .store(should_passthrough, Ordering::Release);
+                }
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |_ui| {});
+
+                let card_rect = egui::Rect::from_center_size(
+                    work_center,
+                    egui::vec2(TOUR_WIDTH, TOUR_HEIGHT),
+                );
+                let mut completed_now = false;
+                egui::Area::new(egui::Id::unique("darkcast_welcome_tour_card"))
+                    .fixed_pos(card_rect.min)
+                    .order(egui::Order::Foreground)
+                    .interactable(true)
+                    .show(&vctx, |ui| {
+                        let (allocated_rect, _) =
+                            ui.allocate_exact_size(card_rect.size(), egui::Sense::hover());
+                        let mut guard = state.tour_state.lock().unwrap_or_else(|e| e.into_inner());
+                        completed_now =
+                            render_tour_card_ui(&vctx, ui, allocated_rect, &mut guard, true, false);
+                    });
+
+                if completed_now {
+                    close_embedded_tour(&vctx, &state);
+                } else {
+                    // Lightweight 16ms hit-test tick while the Welcome Tour is open so cursor
+                    // entry/exit across the 720x460 card boundary flips passthrough instantly.
+                    vctx.request_repaint_after(Duration::from_millis(16));
+                }
+                return;
+            }
+
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     let screen_rect = ui.max_rect();
-                    if state.morph_to_welcome && elapsed >= MORPH_END {
-                        if !state.handoff_ready.swap(true, Ordering::AcqRel) {
-                            vctx.request_repaint_of(egui::ViewportId::ROOT);
-                        }
-                        // Hold the settled 720x460 obsidian card at exact `work_center` across the
-                        // handoff frame until the live Welcome Tour uncloaks on top of it.
-                        let settled_rect = egui::Rect::from_center_size(
-                            work_center,
-                            egui::vec2(TOUR_WIDTH, TOUR_HEIGHT),
-                        )
-                        .shrink(2.0);
-                        paint_tour_backdrop_with_alpha(
-                            ui.painter(),
-                            settled_rect,
-                            TOUR_CORNER_RADIUS,
-                            1.0,
-                        );
-                    } else {
-                        paint_startup_animation_ex(
-                            ui.painter(),
-                            screen_rect,
-                            work_center,
-                            elapsed,
-                            state.morph_to_welcome,
-                        );
-                    }
+                    paint_startup_animation_ex(
+                        ui.painter(),
+                        screen_rect,
+                        work_center,
+                        elapsed,
+                        state.morph_to_welcome,
+                    );
                 });
 
             vctx.request_repaint();
         });
 
-        handoff_now
+        out
+    }
+}
+
+fn close_embedded_tour(vctx: &egui::Context, state: &SharedAnimState) {
+    state.tour_completed.store(true, Ordering::Release);
+    if !state.finished.swap(true, Ordering::AcqRel) {
+        vctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let prev_fg = state.prev_foreground_hwnd.swap(0, Ordering::AcqRel);
+        if prev_fg != 0 {
+            win32::restore_foreground_window(prev_fg);
+        }
+        vctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 

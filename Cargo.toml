@@ -1,6 +1,6 @@
 [package]
 name = "darkcast"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 description = "Ultra-lightweight native Windows command palette launcher built in Rust with zero Electron or AI bloat"
 license = "AGPL-3.0-only"

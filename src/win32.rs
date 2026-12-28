@@ -1,18 +1,19 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::{Mutex, OnceLock};
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree, HANDLE,
-    HGLOBAL, HWND, LPARAM, POINT, WPARAM,
+    HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
@@ -45,18 +46,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, FindWindowW,
-    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HICON,
-    HWND_BROADCAST, HWND_TOPMOST, ICONINFO, PostMessageW, RegisterWindowMessageW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, CreateIconIndirect,
+    DefWindowProcW, FindWindowW, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWLP_WNDPROC, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOPMOST, ICONINFO,
+    IsWindow, PostMessageW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_ERASEBKGND,
+    WM_NCCALCSIZE, WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+/// Off-screen staging coordinates used for 1–2 frame OpenGL swapchain warmup without `DWMWA_CLOAK`.
+pub const OFFSCREEN_POS_PX: i32 = -32000;
+pub const OFFSCREEN_POS_LOGICAL: f32 = -32000.0;
 
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -239,9 +244,10 @@ pub fn path_to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Extracts the Win32 `HWND` as a raw `isize` from an `eframe::Frame`.
-pub fn extract_hwnd(frame: &eframe::Frame) -> Option<isize> {
-    let handle = frame.window_handle().ok()?;
+/// Extracts the Win32 `HWND` as a raw `isize` from any `HasWindowHandle` (such as `eframe::Frame`
+/// or `eframe::CreationContext`).
+pub fn extract_hwnd(source: &impl HasWindowHandle) -> Option<isize> {
+    let handle = source.window_handle().ok()?;
     match handle.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,
@@ -281,6 +287,19 @@ impl ActiveMonitorLayout {
         (cx - phys_w / 2, cy - phys_h / 2, phys_w, phys_h)
     }
 
+    /// Returns `true` if physical screen coordinates `(px, py)` fall inside the centered
+    /// `(logical_w, logical_h)` modal card rect inside `rcWork`.
+    pub fn point_in_centered_modal_px(
+        &self,
+        px: i32,
+        py: i32,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> bool {
+        let (x, y, w, h) = self.centered_modal_rect_px(logical_w, logical_h);
+        px >= x && px < x + w && py >= y && py < y + h
+    }
+
     /// Logical center of `rcWork` relative to the fullscreen overlay's `(monitor_left, monitor_top)`
     /// origin, scaled by `pixels_per_point` so the overlay's deep-drop and 720x460 liquid morph
     /// align pixel-for-pixel with the centered Win32 `HWND`.
@@ -293,21 +312,20 @@ impl ActiveMonitorLayout {
         )
     }
 
-    /// Logical dimensions `(width, height)` of the fullscreen overlay covering `rcMonitor`.
+    /// Physical overlay height strictly 1px shorter than `rcMonitor.height` (`monitor_h - 1`),
+    /// permanently disqualifying the borderless OpenGL viewport from Windows DWM / NVIDIA
+    /// Direct Flip & Fullscreen Exclusive promotion when focused for the Welcome Tour.
+    pub fn overlay_height_px(&self) -> i32 {
+        (self.monitor_h - 1).max(240)
+    }
+
+    /// Logical dimensions `(width, height)` of the overlay, floored on height so DPI scaling
+    /// can never round back up to full `rcMonitor.height`.
     pub fn overlay_size_logical(&self, pixels_per_point: f32) -> (f32, f32) {
         let ppp = pixels_per_point.max(0.5);
         (
             (self.monitor_w as f32 / ppp).max(320.0),
-            (self.monitor_h as f32 / ppp).max(240.0),
-        )
-    }
-
-    /// Logical outer top-left position `(x, y)` of the fullscreen overlay (`rcMonitor`).
-    pub fn overlay_origin_logical(&self, pixels_per_point: f32) -> egui::Pos2 {
-        let ppp = pixels_per_point.max(0.5);
-        egui::pos2(
-            self.monitor_left as f32 / ppp,
-            self.monitor_top as f32 / ppp,
+            ((self.overlay_height_px() as f32) / ppp).floor().max(240.0),
         )
     }
 }
@@ -379,31 +397,103 @@ fn find_owned_window_by_title(title: &str) -> Option<HWND> {
     }
 }
 
-/// Configures a secondary borderless transparent overlay window (located by its unique title
-/// belonging to the current process) as 100% click-through, non-activating, always-on-top,
-/// hidden from Alt+Tab/taskbar, and sized flush across the active monitor's physical bounds.
-pub fn configure_clickthrough_fullscreen_overlay(
-    title: &str,
-    layout: &ActiveMonitorLayout,
-) -> bool {
+fn zero_nc_wndproc_map() -> &'static Mutex<HashMap<isize, isize>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Installs an idempotent per-HWND `WM_NCCALCSIZE` subclass overriding `winit`'s `rgrc[0].top += 1`
+/// undecorated-shadow hack, eliminating the 1–2px white top border hairline on Windows 11 across
+/// the palette, fullscreen startup overlay, and Welcome Tour viewports.
+unsafe fn install_zero_nc_subclass(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let Ok(mut map) = zero_nc_wndproc_map().lock() else {
+        return;
+    };
+    if map.contains_key(&key) {
+        return;
+    }
+    let hook_ptr = zero_nc_wndproc as *const () as isize;
+    unsafe {
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr);
+        if prev != 0 && prev != hook_ptr {
+            map.insert(key, prev);
+        }
+    }
+}
+
+unsafe extern "system" fn zero_nc_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        // Suppress Windows' default GDI background erase so transparent/obsidian windows never flash white.
+        return LRESULT(1);
+    }
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        // Treat 100% of the window rectangle as client area (0px top/side/bottom non-client strip).
+        return LRESULT(0);
+    }
+    let key = hwnd.0 as isize;
+    let orig = if msg == WM_NCDESTROY {
+        zero_nc_wndproc_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&key))
+            .unwrap_or(0)
+    } else {
+        zero_nc_wndproc_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied())
+            .unwrap_or(0)
+    };
+    if orig != 0 {
+        let orig_proc: WNDPROC = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// Applies borderless DWM attributes, nullifies the class background brush (`GCLP_HBRBACKGROUND = 0`),
+/// and installs the `WM_ERASEBKGND` / `WM_NCCALCSIZE` subclass — without modifying `GWL_STYLE`,
+/// calling `SWP_FRAMECHANGED`, or using `DWMWA_CLOAK`.
+unsafe fn apply_zero_border_without_style_edits(hwnd: HWND) {
+    unsafe {
+        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+        install_zero_nc_subclass(hwnd);
+        apply_dwm_borderless_attributes(hwnd);
+    }
+}
+
+/// Clears the shared Win32 window class background brush to `NULL` (`GCLP_HBRBACKGROUND = 0`),
+/// installs the `WM_ERASEBKGND` / `WM_NCCALCSIZE` subclass, and applies borderless DWM attributes
+/// + `DWMWA_TRANSITIONS_FORCEDISABLED = 1` before frame 0.
+pub fn clear_class_background_brush(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        apply_zero_border_without_style_edits(hwnd);
+    }
+}
+
+/// Configures the fullscreen startup overlay while it warms up off-screen at `(-32000, -32000)`:
+/// sets click-through extended styles (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+/// WS_EX_NOACTIVATE`), applies borderless DWM attributes, and sizes it to the active monitor's
+/// physical dimensions off-screen — without `DWMWA_CLOAK`, `GWL_STYLE` edits, or `SWP_FRAMECHANGED`.
+pub fn prepare_offscreen_overlay(title: &str, layout: &ActiveMonitorLayout) -> bool {
     let Some(hwnd) = find_owned_window_by_title(title) else {
         return false;
     };
     unsafe {
-        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+        apply_zero_border_without_style_edits(hwnd);
 
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let updated_style = (style
-            & !(WS_CAPTION.0
-                | WS_THICKFRAME.0
-                | WS_BORDER.0
-                | WS_DLGFRAME.0
-                | WS_OVERLAPPEDWINDOW.0))
-            | WS_POPUP.0
-            | WS_VISIBLE.0;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, updated_style as i32);
-
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let updated_ex = (ex_style
             & !(WS_EX_APPWINDOW.0
                 | WS_EX_WINDOWEDGE.0
@@ -414,33 +504,145 @@ pub fn configure_clickthrough_fullscreen_overlay(
             | WS_EX_TOPMOST.0
             | WS_EX_TOOLWINDOW.0
             | WS_EX_NOACTIVATE.0;
-        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, updated_ex as i32);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated_ex as isize);
 
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            OFFSCREEN_POS_PX,
+            OFFSCREEN_POS_PX,
+            layout.monitor_w,
+            layout.overlay_height_px(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         apply_dwm_borderless_attributes(hwnd);
+        true
+    }
+}
 
+/// One-shot snap after the startup overlay's 2-frame off-screen warmup: moves the already-warmed
+/// transparent overlay onto the active monitor at `monitor_w × (monitor_h - 1)` via
+/// `SetWindowPos`, strictly disqualifying it from Fullscreen Exclusive / Direct Flip promotion.
+pub fn snap_overlay_to_monitor(title: &str, layout: &ActiveMonitorLayout) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             layout.monitor_left,
             layout.monitor_top,
             layout.monitor_w,
-            layout.monitor_h,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            layout.overlay_height_px(),
+            SWP_NOACTIVATE,
         );
+        apply_dwm_borderless_attributes(hwnd);
         true
     }
 }
 
-/// One-shot setup for a borderless secondary modal (e.g. Welcome Tour) BEFORE it is revealed:
-/// 1. Strips all legacy Win32 caption/frame/border/sysmenu/min/max bits from `GWL_STYLE` and
-///    forces `WS_POPUP`.
-/// 2. Cloaks the window via `DWMWA_CLOAK = 1` and disables Windows open/close zoom transitions
-///    (`DWMWA_TRANSITIONS_FORCEDISABLED = 1`).
-/// 3. Locks exact centered physical `rcWork` bounds via a single `SetWindowPos` call with
-///    `SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED`.
-/// 4. Calls `ShowWindow(SW_SHOWNOACTIVATE)` once while still cloaked so `egui`/`glow` paints its
-///    first obsidian frame into the swapchain cleanly with zero visible frame flash.
-pub fn prepare_and_show_cloaked_modal(
+/// Returns the current physical screen cursor coordinates `(x, y)` via Win32 `GetCursorPos`.
+/// Works reliably even while `MousePassthrough(true)` is active (when `egui` receives no pointer events).
+pub fn cursor_pos_px() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
+/// Transitions the already-open startup overlay into interactive Welcome Tour mode in-place
+/// (zero new viewport creation): clears `WS_EX_NOACTIVATE`, preserves or clears click-through
+/// according to `passthrough`, keeps `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, re-asserts borderless
+/// DWM attributes, and grants foreground focus for immediate keyboard navigation.
+pub fn activate_overlay_for_tour(title: &str, passthrough: bool) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut updated_ex = (ex_style
+            & !(WS_EX_NOACTIVATE.0
+                | WS_EX_APPWINDOW.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_DLGMODALFRAME.0))
+            | WS_EX_TOPMOST.0
+            | WS_EX_TOOLWINDOW.0;
+        if passthrough {
+            updated_ex |= WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        } else {
+            updated_ex &= !WS_EX_TRANSPARENT.0;
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated_ex as isize);
+
+        apply_dwm_borderless_attributes(hwnd);
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg_hwnd = GetForegroundWindow();
+        let fg_thread = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
+        true
+    }
+}
+
+/// Configures a secondary modal (e.g. standalone Welcome Tour when startup animation is disabled)
+/// `(-32000, -32000)`: hides it from Alt-Tab/taskbar (`WS_EX_TOOLWINDOW`), applies borderless DWM
+/// attributes, and locks its physical modal dimensions off-screen — without `DWMWA_CLOAK`,
+/// `GWL_STYLE` edits, or `SWP_FRAMECHANGED`.
+pub fn prepare_offscreen_modal(
+    title: &str,
+    layout: &ActiveMonitorLayout,
+    width_logical: f32,
+    height_logical: f32,
+) -> bool {
+    let Some(hwnd) = find_owned_window_by_title(title) else {
+        return false;
+    };
+    let (_, _, phys_w, phys_h) = layout.centered_modal_rect_px(width_logical, height_logical);
+    unsafe {
+        apply_zero_border_without_style_edits(hwnd);
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let updated_ex = (ex_style
+            & !(WS_EX_APPWINDOW.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_DLGMODALFRAME.0))
+            | WS_EX_TOPMOST.0
+            | WS_EX_TOOLWINDOW.0;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated_ex as isize);
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            OFFSCREEN_POS_PX,
+            OFFSCREEN_POS_PX,
+            phys_w,
+            phys_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        apply_dwm_borderless_attributes(hwnd);
+        true
+    }
+}
+
+/// One-shot snap & focus after the Welcome Tour's 2-frame off-screen warmup: moves the already-
+/// painted `#0A0A0D` modal dead-center inside `rcWork` and grants foreground focus.
+pub fn snap_and_focus_modal(
     title: &str,
     layout: &ActiveMonitorLayout,
     width_logical: f32,
@@ -451,185 +653,125 @@ pub fn prepare_and_show_cloaked_modal(
     };
     let (x, y, phys_w, phys_h) = layout.centered_modal_rect_px(width_logical, height_logical);
     unsafe {
-        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
-
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let updated_style = (style
-            & !(WS_CAPTION.0
-                | WS_THICKFRAME.0
-                | WS_BORDER.0
-                | WS_DLGFRAME.0
-                | WS_SYSMENU.0
-                | WS_MINIMIZEBOX.0
-                | WS_MAXIMIZEBOX.0
-                | WS_OVERLAPPEDWINDOW.0))
-            | WS_POPUP.0;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, updated_style as i32);
-
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let updated_ex = (ex_style
-            & !(WS_EX_APPWINDOW.0
-                | WS_EX_WINDOWEDGE.0
-                | WS_EX_CLIENTEDGE.0
-                | WS_EX_DLGMODALFRAME.0))
-            | WS_EX_TOPMOST.0
-            | WS_EX_TOOLWINDOW.0;
-        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, updated_ex as i32);
-
-        apply_dwm_borderless_attributes(hwnd);
-
-        let disable_transitions: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&raw const disable_transitions).cast(),
-            size_of::<u32>() as u32,
-        );
-
-        let cloak: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const cloak).cast(),
-            size_of::<u32>() as u32,
-        );
-
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            phys_w,
-            phys_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        true
-    }
-}
-
-/// One-shot reveal for a cloaked, pre-painted borderless modal:
-/// uncloaks (`DWMWA_CLOAK = 0`), places it `HWND_TOPMOST` without re-triggering frame redraws,
-/// and grants foreground focus so keyboard navigation works immediately.
-pub fn uncloak_and_focus_modal(title: &str) -> bool {
-    let Some(hwnd) = find_owned_window_by_title(title) else {
-        return false;
-    };
-    unsafe {
-        let cloak: u32 = 0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const cloak).cast(),
-            size_of::<u32>() as u32,
-        );
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SET_WINDOW_POS_FLAGS(0),
         );
+        apply_dwm_borderless_attributes(hwnd);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         true
     }
 }
 
-/// Applies frameless transparent palette styles at startup: nullifies the GDI class background
-/// brush (`GCLP_HBRBACKGROUND = 0`) so `WM_ERASEBKGND` never flashes solid pixels, strips all
-/// Win32 frame/border flags, disables DWM non-client rendering/shadows, and hides the window from
-/// Alt-Tab and the taskbar.
+/// Configures the main palette window at startup while parked off-screen at `(-32000, -32000)`:
+/// clears the class background brush, installs the `WM_ERASEBKGND`/`WM_NCCALCSIZE` subclass,
+/// hides it from Alt-Tab/taskbar (`WS_EX_TOOLWINDOW`), and applies borderless DWM attributes
+/// without editing `GWL_STYLE`, calling `SWP_FRAMECHANGED`, or using `DWMWA_CLOAK`.
 pub fn configure_palette_window(hwnd_raw: isize) {
-    if hwnd_raw != 0 {
-        let hwnd = HWND(hwnd_raw as *mut c_void);
-        unsafe {
-            let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
-        }
-    }
-    apply_borderless_popup_style(hwnd_raw, false);
-}
-
-/// Sets or clears `DWMWA_CLOAK` (attribute 13) on the palette window.
-/// Cloaking keeps the HWND completely invisible to DWM compositing while `eframe`/`glow` presents
-/// fresh transparent swapchain frames on wake, eliminating any stale-frame or GDI flash.
-pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
-    let value: BOOL = BOOL(if cloaked { 1 } else { 0 });
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const value).cast(),
-            size_of::<BOOL>() as u32,
-        );
-    }
-}
+        apply_zero_border_without_style_edits(hwnd);
 
-/// Re-applies `WS_POPUP | WS_VISIBLE`, strips any overlapped/border flags winit may re-add on show,
-/// disables DWM non-client rendering, and flushes frame metrics with `SWP_FRAMECHANGED`.
-pub fn enforce_visible_borderless_style(hwnd_raw: isize) {
-    apply_borderless_popup_style(hwnd_raw, true);
-}
-
-fn apply_borderless_popup_style(hwnd_raw: isize, make_visible: bool) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-
-    unsafe {
-        // Strip all overlapped/caption/border/sizing frame flags and force WS_POPUP.
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let mut updated_style = (style
-            & !(WS_CAPTION.0
-                | WS_THICKFRAME.0
-                | WS_BORDER.0
-                | WS_DLGFRAME.0
-                | WS_OVERLAPPEDWINDOW.0))
-            | WS_POPUP.0;
-        if make_visible {
-            updated_style |= WS_VISIBLE.0;
-        }
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, updated_style as i32);
-
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let updated_ex = (ex_style
             & !(WS_EX_APPWINDOW.0
                 | WS_EX_WINDOWEDGE.0
                 | WS_EX_CLIENTEDGE.0
                 | WS_EX_DLGMODALFRAME.0))
             | WS_EX_TOOLWINDOW.0;
-        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, updated_ex as i32);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated_ex as isize);
 
         apply_dwm_borderless_attributes(hwnd);
+    }
+}
 
-        // Flush cached non-client window styles immediately so Windows drops any border/shadow.
-        let flags = if make_visible {
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
-        } else {
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        };
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+/// Parks the palette window off-screen at `(-32000, -32000)` behind other windows while keeping
+/// its OpenGL surface warm and alive (preventing MPO/swapchain flashes on subsequent wakes).
+pub fn park_window_offscreen(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            OFFSCREEN_POS_PX,
+            OFFSCREEN_POS_PX,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Captures the currently focused window belonging to another process (e.g. a running game or
+/// app) so Darkcast can restore keyboard focus cleanly when parking back off-screen.
+pub fn get_external_foreground_window() -> Option<isize> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        (pid != 0 && pid != std::process::id()).then_some(fg.0 as isize)
+    }
+}
+
+/// Returns foreground focus to a previously active external window (if still alive) right after
+/// Darkcast parks off-screen.
+pub fn restore_foreground_window(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 
 unsafe fn apply_dwm_borderless_attributes(hwnd: HWND) {
     unsafe {
-        // Completely disable DWM non-client rendering (kills Windows 11's faint drop shadow & 1px frame).
-        let ncrp: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
+        // Kill Windows 11's 1px DWM frame border (attribute 34 = DWMWA_COLOR_NONE / 0xFFFFFFFE).
+        // NOTE: Do NOT set `DWMNCRP_DISABLED` while leaving `GWL_STYLE` untouched, as disabling
+        // DWM non-client rendering causes Windows to fall back to a legacy Vista Basic border.
+        let border_none: u32 = DWMWA_COLOR_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            (&raw const ncrp).cast(),
-            size_of::<DWMNCRENDERINGPOLICY>() as u32,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_none).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        // Prevent DWM from applying outer corner rounding (attribute 33 = DWMWCP_DONOTROUND / 1).
+        let corner: u32 = DWMWCP_DONOTROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of::<u32>() as u32,
+        );
+
+        // Disable DWM open/close/show transition animations (attribute 3 = 1).
+        let disable_transitions: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable_transitions).cast(),
+            size_of::<u32>() as u32,
         );
 
         let dark: BOOL = BOOL(1);
@@ -639,37 +781,17 @@ unsafe fn apply_dwm_borderless_attributes(hwnd: HWND) {
             (&raw const dark).cast(),
             size_of::<BOOL>() as u32,
         );
-
-        // Kill Windows 11's 1px DWM frame border on transparent windows.
-        let border_none: u32 = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border_none).cast(),
-            size_of::<u32>() as u32,
-        );
-
-        // Prevent DWM from applying outer rounding or window shadow to the invisible canvas.
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner).cast(),
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
     }
 }
 
-/// Positions the transparent palette canvas on the active monitor containing the mouse cursor
-/// (`MonitorFromPoint` + `MONITOR_DEFAULTTONEAREST`), accounting for that monitor's effective DPI:
-/// - Horizontally centered within `rcWork`.
-/// - Vertically placed so the search bar (resting at `drop_rest_y_logical` below the canvas top)
-///   lands in the upper-third of the active monitor's work area without clipping top/bottom edges.
-pub fn position_top_center_on_cursor_monitor(
+/// Snaps the already-warmed transparent palette window onto the active cursor monitor's upper
+/// ~22.5% sweet spot (DPI-scaled) and reliably grants foreground focus across fullscreen/borderless
+/// games and GPU-accelerated apps — without editing `GWL_STYLE` or calling `SWP_FRAMECHANGED`.
+pub fn snap_and_focus_palette_on_cursor_monitor(
     hwnd_raw: isize,
     canvas_w_logical: f32,
     canvas_h_logical: f32,
-    drop_rest_y_logical: f32,
+    bar_center_offset_logical: f32,
 ) {
     if hwnd_raw == 0 {
         return;
@@ -729,52 +851,9 @@ pub fn position_top_center_on_cursor_monitor(
             work.bottom,
             phys_w,
             phys_h,
-            (drop_rest_y_logical * dpi_scale).round() as i32,
+            (bar_center_offset_logical * dpi_scale).round() as i32,
         );
 
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            target_x,
-            target_y,
-            phys_w,
-            phys_h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-/// Computes the top-left `(x, y)` physical pixel origin so a canvas of size `(phys_w, phys_h)`
-/// with its search bar at `bar_offset_y` lands centered horizontally and in the upper-third
-/// (~25% down) of the monitor work area without clipping past the top or bottom work bounds.
-pub fn compute_monitor_upper_third_origin(
-    work_left: i32,
-    work_top: i32,
-    work_right: i32,
-    work_bottom: i32,
-    phys_w: i32,
-    phys_h: i32,
-    bar_offset_y: i32,
-) -> (i32, i32) {
-    let work_w = (work_right - work_left).max(1);
-    let work_h = (work_bottom - work_top).max(1);
-
-    let target_x = work_left + (work_w - phys_w) / 2;
-    let desired_bar_y = work_top + (work_h as f32 * 0.25).round() as i32;
-    let max_y = (work_bottom - phys_h).max(work_top);
-    let target_y = (desired_bar_y - bar_offset_y).clamp(work_top, max_y);
-
-    (target_x, target_y)
-}
-
-/// Shows the palette window and reliably brings it to the foreground across Windows focus locks.
-pub fn show_and_focus_window(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-
-    unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg_hwnd = GetForegroundWindow();
         let fg_thread = if !fg_hwnd.0.is_null() {
@@ -787,20 +866,16 @@ pub fn show_and_focus_window(hwnd_raw: isize) {
             && fg_thread != cur_thread
             && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
 
-        // Apply WS_POPUP + DWMNCRP_DISABLED while still hidden so ShowWindow never flashes
-        // a non-client frame or background erase on wake.
-        apply_borderless_popup_style(hwnd_raw, false);
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOMOVE,
+            target_x,
+            target_y,
+            phys_w,
+            phys_h,
+            SWP_SHOWWINDOW,
         );
+        apply_dwm_borderless_attributes(hwnd);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
@@ -810,15 +885,28 @@ pub fn show_and_focus_window(hwnd_raw: isize) {
     }
 }
 
-/// Immediately hides the palette window without closing the application.
-pub fn hide_window(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+/// Computes the top-left `(x, y)` physical pixel origin so a canvas of size `(phys_w, phys_h)`
+/// whose search bar center sits `bar_center_offset_y` physical pixels below the canvas top lands
+/// centered horizontally and cleanly in the upper ~22.5% sweet spot of the monitor's `rcWork`
+/// (shifted upward by the exact droplet headroom, never double-scaled or clipped).
+pub fn compute_monitor_upper_third_origin(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    phys_w: i32,
+    phys_h: i32,
+    bar_center_offset_y: i32,
+) -> (i32, i32) {
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+
+    let target_x = work_left + (work_w - phys_w) / 2;
+    let desired_bar_center_y = work_top + (work_h as f32 * 0.225).round() as i32;
+    let max_y = (work_bottom - phys_h).max(work_top);
+    let target_y = (desired_bar_center_y - bar_center_offset_y).clamp(work_top, max_y);
+
+    (target_x, target_y)
 }
 
 /// Launches a file, shortcut (`.lnk`), executable, or document via Win32 `ShellExecuteW`.
@@ -1221,18 +1309,20 @@ mod tests {
 
     #[test]
     fn monitor_upper_third_centers_on_secondary_and_high_dpi_monitors() {
-        // Primary 1080p @ 100% (`work_h = 1040`)
-        let (x1, y1) = compute_monitor_upper_third_origin(0, 0, 1920, 1040, 780, 620, 140);
+        // Primary 1080p @ 100% (`work_h = 1040`, bar center offset = 140 + 27 = 167px)
+        let (x1, y1) = compute_monitor_upper_third_origin(0, 0, 1920, 1040, 780, 620, 167);
         assert_eq!(x1, (1920 - 780) / 2);
-        assert_eq!(y1 + 140, 260); // 25% of 1040
+        assert_eq!(y1 + 167, 234); // Search bar center sits cleanly at 22.5% of 1040
 
         // Secondary 1440p monitor positioned to the LEFT (negative coordinates) at 150% DPI
-        let (x2, y2) = compute_monitor_upper_third_origin(-2560, 0, 0, 1400, 1170, 930, 210);
+        let bar_center_150 = (167.0_f32 * 1.5).round() as i32;
+        let (x2, y2) =
+            compute_monitor_upper_third_origin(-2560, 0, 0, 1400, 1170, 930, bar_center_150);
         assert_eq!(x2, -2560 + (2560 - 1170) / 2);
-        assert_eq!(y2 + 210, 350); // 25% of 1400
+        assert_eq!(y2 + bar_center_150, 315); // 22.5% of 1400
 
         // Compact 720p monitor: never clips past top or bottom work bounds
-        let (_, y3) = compute_monitor_upper_third_origin(0, 0, 1280, 680, 780, 620, 140);
+        let (_, y3) = compute_monitor_upper_third_origin(0, 0, 1280, 680, 780, 620, 167);
         assert!(y3 >= 0 && y3 + 620 <= 680);
     }
 
@@ -1257,11 +1347,41 @@ mod tests {
         assert_eq!(mh, 575);
         assert_eq!(mx + mw / 2, -1280);
         assert_eq!(my + mh / 2, 700);
+        assert!(layout.point_in_centered_modal_px(-1280, 700, 720.0, 460.0));
+        assert!(layout.point_in_centered_modal_px(mx, my, 720.0, 460.0));
+        assert!(layout.point_in_centered_modal_px(mx + mw - 1, my + mh - 1, 720.0, 460.0));
+        assert!(!layout.point_in_centered_modal_px(mx - 1, my, 720.0, 460.0));
+        assert!(!layout.point_in_centered_modal_px(mx + mw, my, 720.0, 460.0));
 
         // Overlay logical work center multiplied back by DPI and added to monitor origin hits exact rcWork center
         let overlay_center = layout.overlay_work_center_logical(layout.dpi_scale);
         let reconstructed_x = layout.monitor_left + (overlay_center.x * layout.dpi_scale).round() as i32;
         let reconstructed_y = layout.monitor_top + (overlay_center.y * layout.dpi_scale).round() as i32;
         assert_eq!((reconstructed_x, reconstructed_y), (-1280, 700));
+
+        // Overlay height must stay strictly below full monitor height across all DPI scales so
+        // Windows DWM / NVIDIA drivers never promote it to Fullscreen Exclusive / Direct Flip.
+        for &(w, h, dpi) in &[
+            (1920, 1080, 1.0_f32),
+            (2560, 1440, 1.25_f32),
+            (3840, 2160, 1.5_f32),
+            (3840, 2160, 1.75_f32),
+            (3840, 2160, 2.0_f32),
+        ] {
+            let l = ActiveMonitorLayout {
+                monitor_left: 0,
+                monitor_top: 0,
+                monitor_w: w,
+                monitor_h: h,
+                work_left: 0,
+                work_top: 0,
+                work_right: w,
+                work_bottom: h - 40,
+                dpi_scale: dpi,
+            };
+            assert!(l.overlay_height_px() < h);
+            let (_, logical_h) = l.overlay_size_logical(dpi);
+            assert!((logical_h * dpi).round() as i32 <= h - 1);
+        }
     }
 }

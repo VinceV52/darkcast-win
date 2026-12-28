@@ -40,6 +40,10 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Darkcast")
+        .with_position(egui::pos2(
+            win32::OFFSCREEN_POS_LOGICAL,
+            win32::OFFSCREEN_POS_LOGICAL,
+        ))
         .with_inner_size([canvas_width, canvas_height])
         .with_decorations(false)
         .with_transparent(true)
@@ -47,7 +51,7 @@ fn main() -> eframe::Result<()> {
         .with_always_on_top()
         .with_resizable(false)
         .with_taskbar(false)
-        .with_visible(false);
+        .with_active(false);
 
     if let Some(icon) = win32::load_app_viewport_icon() {
         viewport = viewport.with_icon(icon);
